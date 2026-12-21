@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'self'; img-src 'self' data:; script-src 'self'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>雾屿 · Mist Isle</title>
+    <link rel="stylesheet" href="theme.css" />
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <aside>
+      <div class="brand">
+        <img src="icon.svg" alt="" />
+        <div>雾屿<small>Mist Isle</small></div>
+      </div>
+      <nav id="nav"></nav>
+      <footer>
+        <span class="dot" id="led"></span><b id="service">正在连接</b><small id="version"></small>
+      </footer>
+    </aside>
+    <main>
+      <header>
+        <h1 id="title">工作概览</h1>
+        <div id="actions"></div>
+      </header>
+      <section id="view"></section>
+    </main>
+    <dialog id="dialog">
+      <form id="edit">
+        <div id="fields"></div>
+        <div class="row end">
+          <button type="button" id="cancel">取消</button><button id="submit" class="primary">确认</button>
+        </div>
+      </form>
+    </dialog>
+    <div role="status" id="toast" hidden></div>
+  </body>
+</html>

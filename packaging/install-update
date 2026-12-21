@@ -1,0 +1,28 @@
+#!/usr/bin/python3 -I
+"""Receive a signed package on stdin. Never open a caller-specified path as root."""
+import os
+import sys
+import tempfile
+import subprocess
+from pathlib import Path
+
+sys.path.insert(0, "/usr/lib/mist-isle")
+from mist_isle.update import LIMIT, verify
+
+if os.geteuid() != 0 or len(sys.argv) != 2:
+    sys.exit(2)
+os.chdir("/")
+with tempfile.TemporaryDirectory(dir="/var/tmp") as temp:
+    root = Path(temp)
+    pkg, sig = root / "mist-isle.deb", root / "release.sig"
+    sig.write_bytes(sys.stdin.buffer.read(64))
+    data = sys.stdin.buffer.read(LIMIT + 1)
+    if len(data) > LIMIT:
+        sys.exit(3)
+    pkg.write_bytes(data)
+    verify(pkg, sig, sys.argv[1])
+    subprocess.run(
+        ["/usr/bin/apt-get", "--no-remove", "-y", "install", str(pkg)],
+        check=True,
+        env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "DEBIAN_FRONTEND": "noninteractive"},
+    )

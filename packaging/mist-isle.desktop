@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Mist Isle
+Name[zh_CN]=雾屿 · Mist Isle
+Comment=WeChat and QQ message console
+Comment[zh_CN]=管理微信与 QQ 消息、模型及更新
+Exec=mist-isle gui
+Icon=mist-isle
+Terminal=false
+Categories=Network;InstantMessaging;Utility;
+StartupNotify=true

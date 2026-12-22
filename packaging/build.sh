@@ -13,7 +13,7 @@ Architecture: all
 Section: net
 Priority: optional
 Maintainer: luocuiyu <luocuiyu@users.noreply.github.com>
-Depends: python3 (>= 3.10), python3-requests, python3-gi, gir1.2-gtk-3.0, gir1.2-webkit2-4.1, gir1.2-atspi-2.0, at-spi2-core, xdotool, xdg-utils, openssl (>= 3.0), ca-certificates, pkexec, systemd, dbus-user-session
+Depends: python3 (>= 3.10), python3-requests, python3-qrcode, python3-png, python3-gi, gir1.2-gtk-3.0, gir1.2-webkit2-4.1, gir1.2-atspi-2.0, at-spi2-core, xdotool, xdg-utils, openssl (>= 3.0), ca-certificates, pkexec, systemd, dbus-user-session
 Recommends: fonts-noto-cjk
 Description: Mist Isle - Linux messaging console for WeChat and QQ
  Local desktop and OneBot adapters, conversation memory and signed updates.

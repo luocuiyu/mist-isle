@@ -16,8 +16,9 @@ from .control import Console
 ASSETS = Path(__file__).parent / "gui"
 
 
-def run():
+def run(qq_login=False):
     from .settings import load
+
     load()
     console = Console()
     pool = ThreadPoolExecutor(max_workers=1)
@@ -63,6 +64,25 @@ def run():
         if view.get_uri() != url:
             return
         job = json.loads(msg.get_js_value().to_string())
+        if job["action"] in ("import-qq", "local"):
+            profile = job["action"] == "import-qq"
+            chooser = Gtk.FileChooserNative.new(
+                "选择 OneBot 配置" if profile else "选择可信的官方安装包",
+                win,
+                Gtk.FileChooserAction.OPEN,
+                "选择",
+                "取消",
+            )
+            file_filter = Gtk.FileFilter()
+            file_filter.add_pattern("*.json" if profile else "*.deb")
+            chooser.add_filter(file_filter)
+            accepted = chooser.run() == Gtk.ResponseType.ACCEPT
+            filename = chooser.get_filename()
+            chooser.destroy()
+            if not accepted or not filename:
+                respond(dict(id=job["id"], error="已取消"))
+                return
+            job["params"]["filename"] = filename
         queue = updates if job["action"] in ("check", "install", "download", "auto_check") else pool
         queue.submit(execute, job)
 
@@ -78,6 +98,13 @@ def run():
     win.set_size_request(860, 570)
     win.connect("destroy", Gtk.main_quit)
     win.add(view)
+    if qq_login:
+
+        def on_load(web, event):
+            if event == WebKit2.LoadEvent.FINISHED:
+                web.evaluate_javascript("openQQ()", -1, None, None, None, None, None)
+
+        view.connect("load-changed", on_load)
     view.load_uri(url)
     win.show_all()
     GLib.timeout_add_seconds(6 * 3600, auto)

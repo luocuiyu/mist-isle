@@ -2,6 +2,7 @@
 
 import asyncio
 import logging
+import re
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +11,15 @@ from .. import wxcal as ui
 from ..models import Inbound
 
 log = logging.getLogger(__name__)
+
+
+def preview_text(lines):
+    # Some Linux versions put the unread count on its own accessible line.
+    for line in lines:
+        value = re.sub(r"^\[\d+条\]\s*", "", line.strip())
+        if value:
+            return value
+    return ""
 
 
 def conversations():
@@ -21,10 +31,12 @@ def conversations():
     result = {}
     entries = lists[0]
     for i in range(min(100, entries.get_child_count())):
-        row = entries.get_child_at_index(i).get_name().splitlines()
+        item = entries.get_child_at_index(i)
+        item.clear_cache()
+        row = item.get_name().splitlines()
         if len(row) >= 2:
             title = row[0].strip()
-            result[title] = None if title in result else row[1].strip()
+            result[title] = None if title in result else preview_text(row[1:])
     return result
 
 
@@ -68,12 +80,23 @@ def side(item, a):
 def latest(name, a, g):
     target = ui._chat(ui._walk(ui._app(a), a, g), name, a)
     msgs = target["messages"]
+    msgs.clear_cache()
     n = msgs.get_child_count()
     if n < 1:
         return None, "", ()
     last = msgs.get_child_at_index(n - 1)
+    last.clear_cache()
     tail = tuple(msgs.get_child_at_index(i).get_name() for i in range(max(n - 4, 0), n))
     return side(last, a), last.get_name().strip(), (n, tail)
+
+
+def mentions(text, alias):
+    return bool(alias and re.search(r"@" + re.escape(alias) + r"(?=\s|$|[，。！？,.!?])", text))
+
+
+def matches(preview, text):
+    preview = preview_text(preview.splitlines())
+    return preview == text or preview.endswith(("：" + text, ": " + text, "： " + text))
 
 
 def read_new(name, preview):
@@ -83,7 +106,7 @@ def read_new(name, preview):
         direction, text, _ = latest(name, a, g)
         if direction != "in" or not text or text.startswith("["):
             return ""
-        if preview != text and not preview.endswith(("：" + text, ": " + text)):
+        if not matches(preview, text):
             return ""
         return text
 
@@ -91,9 +114,9 @@ def read_new(name, preview):
 def deliver(name, text):
     with ui._desktop_lock():
         a, g = ui._atspi()
-        ui.open_chat(name, require_clean_composer=True)
+        opened = ui.open_chat(name, require_clean_composer=True)
         _, _, before = latest(name, a, g)
-        ui._send_text_locked(a, g, ui.DEFAULT_STATE_DIR, name, text)
+        ui._send_text_locked(a, g, ui.DEFAULT_STATE_DIR, name, text, opened=opened)
         for _ in range(3):
             direction, echo, after = latest(name, a, g)
             if direction == "out" and echo == text.strip() and before != after:
@@ -140,10 +163,14 @@ class DesktopAdapter:
                 for name, preview in self.changes(snapshot):
                     route = self.routes[name]
                     group = route["role"] in ("ordinary", "free")
-                    if route["role"] == "ordinary" and not (self.alias and "@" + self.alias in preview):
+                    if route["role"] == "ordinary" and not mentions(preview, self.alias):
                         continue
-                    text = await self.call(read_new, name, preview)
-                    if text:
+                    try:
+                        text = await self.call(read_new, name, preview)
+                    except ui.CalibrateError:
+                        log.warning("会话或草稿未通过检查，已跳过本条")
+                        continue
+                    if text and (route["role"] != "ordinary" or mentions(text, self.alias)):
                         self.on_inbound(
                             Inbound(
                                 channel="wechat",

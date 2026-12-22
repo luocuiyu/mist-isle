@@ -229,13 +229,12 @@ def _no_foreign_draft(Atspi, GLib, name: str) -> None:
         ns = _walk(_app(Atspi), Atspi, GLib)
         for n, r, nm in ns:
             if r == "text" and nm != "搜索" and "EditableText" in n.get_interfaces():
-                if Atspi.Text.get_text(n, 0, -1).strip():
+                if Atspi.Text.get_text(n, 0, -1):
                     raise CalibrateError("微信输入框已有草稿，请先处理")
-                return
     except CalibrateError:
         raise
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:
+        raise CalibrateError("无法确认微信草稿状态") from exc
 
 
 def open_chat(name: str, known=(), require_clean_composer: bool = False) -> dict:
@@ -246,6 +245,14 @@ def open_chat(name: str, known=(), require_clean_composer: bool = False) -> dict
     app = _app(Atspi)
     wid, x, y, w, h = activate_window()
     ns = _walk(app, Atspi, GLib)
+    for node, role, label in ns:
+        if role == "list" and label == "会话":
+            titles = [
+                node.get_child_at_index(i).get_name().split("\n", 1)[0].strip()
+                for i in range(min(300, node.get_child_count()))
+            ]
+            if titles.count(name) > 1:
+                raise CalibrateError("微信存在同名目标，请设置唯一备注后重试")
     try:
         return {"target": _chat(ns, name, Atspi), "geometry": (wid, x, y, w, h)}
     except CalibrateError:
@@ -318,10 +325,10 @@ def send_text(state_dir: str | Path, name: str, text: str) -> bool:
         return _send_text_locked(Atspi, GLib, state_dir, name, text)
 
 
-def _send_text_locked(Atspi, GLib, state_dir, name, text) -> bool:
-    opened = open_chat(name, known=_known_in(state_dir), require_clean_composer=True)
+def _send_text_locked(Atspi, GLib, state_dir, name, text, opened=None) -> bool:
+    opened = opened or open_chat(name, known=_known_in(state_dir), require_clean_composer=True)
     target = opened["target"]
-    if Atspi.Text.get_text(target["input"], 0, -1).strip():
+    if Atspi.Text.get_text(target["input"], 0, -1):
         raise CalibrateError("微信输入框已有草稿，请先处理")
     target["input"].get_component_iface().grab_focus()
     if not Atspi.EditableText.set_text_contents(target["input"], text):
@@ -333,6 +340,8 @@ def _send_text_locked(Atspi, GLib, state_dir, name, text) -> bool:
         raise CalibrateError("微信输入内容校验失败")
     if not target["send"].get_state_set().contains(Atspi.StateType.ENABLED):
         raise CalibrateError("微信发送按钮尚不可用")
+    if _xdotool("getactivewindow").stdout.strip() != opened["geometry"][0]:
+        raise CalibrateError("微信窗口已失去焦点，已取消发送")
     _click(target["send"], Atspi)
     time.sleep(0.4)
     after = _chat(_walk(app, Atspi, GLib), name, Atspi)

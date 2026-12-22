@@ -11,7 +11,7 @@ from .config import Config, DEFAULTS, _deep_merge
 
 HOME = Path(os.getenv("XDG_DATA_HOME") or Path.home() / ".local/share") / "mist-isle"
 PORT = 18732
-SECRET_FIELDS = ("key", "reader_key", "writer_key", "token", "control")
+SECRET_FIELDS = ("key", "reader_key", "writer_key", "token", "webui_key", "control")
 INITIAL = dict(
     base="http://127.0.0.1:11434/v1",
     model="",
@@ -108,6 +108,8 @@ def change(data, op, p):
             and not (p.get("key") or p.get("clear_key"))
         ):
             raise ValueError("更改模型地址时请重新填写或清除密钥")
+        if any(c in result.get("token", "") for c in "\r\n"):
+            raise ValueError("访问令牌不能包含换行")
         result["quiet"] = int(result["quiet"])
         if not 100 <= result["quiet"] <= 5000:
             raise ValueError("合并等待应在 100 至 5000 毫秒之间")

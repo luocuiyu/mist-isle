@@ -44,7 +44,7 @@ def main():
         "action",
         nargs="?",
         default="gui",
-        choices=["gui", "serve", "status", "probe", "check-update", "init"],
+        choices=["gui", "qq-login", "serve", "status", "probe", "check-update", "init"],
     )
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
@@ -52,10 +52,10 @@ def main():
         os.environ["GDK_BACKEND"] = "x11"
     if args.action == "serve":
         asyncio.run(serve())
-    elif args.action == "gui":
+    elif args.action in ("gui", "qq-login"):
         from .window import run
 
-        run()
+        run(args.action == "qq-login")
     elif args.action == "probe":
         from .adapters.desktop import conversations
 

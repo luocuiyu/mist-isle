@@ -8,7 +8,7 @@ import time
 
 import requests
 
-from . import __version__, settings as cfg, update, clients
+from . import __version__, settings as cfg, update, clients, gateway
 from .responder import Responder
 
 UNIT = "mist-isle.service"
@@ -30,7 +30,7 @@ def control(data, path, payload=None):
             "GET" if payload is None else "POST",
             f"http://127.0.0.1:{cfg.PORT}/" + path,
             json=payload,
-            timeout=2,
+            timeout=60 if path == "send" else 2,
             allow_redirects=False,
             headers={"Authorization": "Bearer " + data["control"]},
         )
@@ -75,6 +75,7 @@ def start(data):
 class Console:
     def __init__(self):
         self.info = {}
+        self.login_cache = {}
         self.cache = cfg.HOME / "updates"
 
     def call(self, action, p):
@@ -110,6 +111,24 @@ class Console:
                 return start(data)
             unit("stop", required=True)
             return "消息服务已停止"
+        if action in ("qq-login", "qq-state"):
+            return gateway.login(
+                p.get("webui_key") or data.get("webui_key"), action == "qq-login", self.login_cache
+            )
+        if action == "import-qq":
+            if unit("is-active"):
+                raise ValueError("请先停止消息服务，再导入网关配置")
+            try:
+                values = gateway.profile(p["filename"])
+            except (OSError, KeyError, TypeError, AttributeError, ValueError) as exc:
+                raise ValueError("请检查配置中的本机正向 WebSocket、端口及令牌") from exc
+            data.pop("webui_key", None)
+            cfg.save(cfg.change(data, "save", values))
+            return (
+                "已导入本机网关及扫码配置"
+                if "webui_key" in values
+                else "已导入网关，扫码需另填 WebUI 令牌"
+            )
         if action in ("save", "auto", "add", "edit", "remove"):
             changed = cfg.change(data, action, p)
             if "boot" in p and p["boot"] != unit("is-enabled"):
@@ -153,6 +172,8 @@ class Console:
             if proc.returncode:
                 raise ValueError("未找到会话列表，请确认微信已登录、显示主窗口并启用辅助功能")
             return "微信会话列表可访问"
+        if action == "local":
+            return clients.perform(action, p["client"], p["filename"])
         if action in ("launch", "fetch", "site"):
             return clients.perform(action, p["client"])
         if action == "repo":

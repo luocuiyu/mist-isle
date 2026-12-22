@@ -11,6 +11,7 @@ Receipts are the returned message_id — confirmed synchronously, so QQ has no
 from __future__ import annotations
 
 from ..aio import run_daemon
+from collections import deque
 
 import asyncio
 import base64
@@ -38,6 +39,21 @@ class QQAdapter:
         self._pending: dict[str, asyncio.Future] = {}
         self._task: asyncio.Task | None = None
         self._closed = False
+        self._received = deque(maxlen=2048)
+        self._sent = deque(maxlen=1024)
+        self._last_online = 0.0
+
+    @property
+    def online(self):
+        return bool(
+            self.ws and self.self_id and self._last_online and time.monotonic() - self._last_online < 90
+        )
+
+    def _presence(self, frame):
+        self.self_id = str(frame.get("self_id") or self.self_id)
+        if frame.get("meta_event_type") == "heartbeat":
+            status = frame.get("status") or {}
+            self._last_online = time.monotonic() if status.get("online") is True else 0.0
 
     # ---------- connection ----------
     def _token(self) -> str:
@@ -76,18 +92,27 @@ class QQAdapter:
                 self.ws = await self._connect()
                 log.info("QQ connected to %s", self.cfg["ws_url"])
                 delay = 1.0
-                await self._read_loop()
+                try:
+                    await self._read_loop()
+                    if not self._closed:
+                        raise ConnectionError("QQ link closed")
+                finally:
+                    ws, self.ws = self.ws, None
+                    self.self_id = ""
+                    self._last_online = 0.0
+                    if ws:
+                        await run_daemon(ws.close)
             except asyncio.CancelledError:
                 raise
             except Exception as e:  # noqa: BLE001
-                if not self._closed:
-                    log.warning("QQ link down: %s (retrying in %.0fs)", e, delay)
-                    await asyncio.sleep(delay)
-                    delay = min(delay * 2, 30)
                 for fut in self._pending.values():
                     if not fut.done():
                         fut.set_exception(ConnectionError("QQ link closed"))
                 self._pending.clear()
+                if not self._closed:
+                    log.warning("QQ link down: %s (retrying in %.0fs)", type(e).__name__, delay)
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 30)
 
     async def _read_loop(self) -> None:
         assert self.ws is not None
@@ -106,7 +131,11 @@ class QQAdapter:
                 fut = self._pending.pop(frame["echo"])
                 if fut.done():
                     continue
-                if frame.get("status") == "ok" or frame.get("retcode") == 0:
+                if (
+                    frame.get("status", "ok") == "ok"
+                    and frame.get("retcode", 0) == 0
+                    and ("status" in frame or "retcode" in frame)
+                ):
                     fut.set_result(frame.get("data"))
                 else:
                     fut.set_exception(
@@ -116,8 +145,7 @@ class QQAdapter:
                     )
                 continue
             if frame.get("post_type") == "meta_event":
-                if frame.get("meta_event_type") == "lifecycle":
-                    self.self_id = str(frame.get("self_id") or self.self_id)
+                self._presence(frame)
                 continue
             try:
                 self._on_event(frame)
@@ -131,8 +159,8 @@ class QQAdapter:
         fut = asyncio.get_running_loop().create_future()
         self._pending[echo] = fut
         payload = json.dumps({"action": action, "params": params, "echo": echo}, ensure_ascii=False)
-        await run_daemon(self.ws.send_text, payload)
         try:
+            await run_daemon(self.ws.send_text, payload)
             return await asyncio.wait_for(fut, timeout or self.cfg.get("action_timeout_s", 15))
         finally:
             self._pending.pop(echo, None)
@@ -155,25 +183,20 @@ class QQAdapter:
         return None
 
     def _on_event(self, event: dict) -> None:
-        if event.get("post_type") == "request" and event.get("request_type") == "friend":
-            if self.owner_qq and str(event.get("user_id")) == self.owner_qq:
-                asyncio.ensure_future(
-                    self.call("set_friend_add_request", {"flag": event.get("flag"), "approve": True})
-                )
-            return
         if event.get("post_type") != "message":
             return
         self_id = str(event.get("self_id") or self.self_id or "")
         if self_id:
             self.self_id = self_id
         user_id = str(event.get("user_id") or "")
-        if user_id == self_id:
+        if not self_id or not user_id or user_id == self_id:
             return
         parts = (
             event.get("message")
             if isinstance(event.get("message"), list)
             else [{"type": "text", "data": {"text": str(event.get("raw_message") or "")}}]
         )
+        reply = None
         msg_type = event.get("message_type")
         if msg_type == "private":
             role = self._private_role(user_id)
@@ -191,17 +214,26 @@ class QQAdapter:
             mentioned = any(
                 p.get("type") == "at" and str(p.get("data", {}).get("qq")) == self_id for p in parts
             )
-            reply = next((p for p in parts if p.get("type") == "reply"), None)
+            reply = next(
+                (
+                    p
+                    for p in parts
+                    if p.get("type") == "reply"
+                    and (self_id, group_id, str(p.get("data", {}).get("id"))) in self._sent
+                ),
+                None,
+            )
             if group_mode == "ordinary" and not mentioned and not reply:
                 return
             conv = "group"
             chat_id = group_id
-            addressed = mentioned
+            addressed = mentioned or reply is not None
             role = "member"
         else:
             return
         msg_id = str(event.get("message_id") or "")
-        if not msg_id:
+        key = (self_id, conv, chat_id, msg_id)
+        if not msg_id or key in self._received:
             return
         text = "".join(
             str(p.get("data", {}).get("text", "")) for p in parts if p.get("type") == "text"
@@ -225,6 +257,10 @@ class QQAdapter:
             role=role,
             quoted_bot=(reply is not None),
         )
+        if not text:
+            return
+        self._last_online = time.monotonic()
+        self._received.append(key)
         self.on_inbound(inbound)
 
     # ---------- sending ----------
@@ -235,7 +271,11 @@ class QQAdapter:
             action, {key: int(chat_id) if chat_id.isdigit() else chat_id, "message": message}
         )
         mid = data.get("message_id") if isinstance(data, dict) else None
-        return str(mid) if mid is not None else None
+        if mid is None:
+            raise ValueError("QQ 未返回消息编号")
+        if conv == "group":
+            self._sent.append((self.self_id, str(chat_id), str(mid)))
+        return str(mid)
 
     async def send_text(
         self, conv: str, chat_id: str, text: str, at_user: str | None = None

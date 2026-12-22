@@ -60,7 +60,7 @@ class ControlServer:
                             "ok": True,
                             **outer.bridge.stats,
                             "wechat": bool(getattr(bridge.wechat, "account_id", None)),
-                            "qq": bool(getattr(bridge.qq, "ws", None)),
+                            "qq": bool(getattr(bridge.qq, "online", False)),
                             "time": time.time(),
                         },
                     )

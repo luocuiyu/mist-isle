@@ -41,16 +41,21 @@ def url(client, arch):
     return info["x64DownloadUrl" if arch == "amd64" else "armDownloadUrl"]["deb"]
 
 
-def download(client):
+def download(client, local=None):
     if client not in SITES:
         raise ValueError("未知客户端")
     arch = subprocess.check_output(["dpkg", "--print-architecture"], text=True).strip()
-    link = url(client, arch)
+    link = None if local else url(client, arch)
     dest = settings.HOME / "clients"
     dest.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(dir=dest) as tmp:
         pkg = Path(tmp) / (client + ".deb")
-        for _ in range(4):
+        if local:
+            source = Path(local)
+            if not source.is_file() or source.suffix != ".deb" or source.stat().st_size > 1024**3:
+                raise ValueError("请选择小于 1 GiB 的本地 deb 文件")
+            shutil.copyfile(source, pkg)
+        for _ in range(0 if local else 4):
             parts = urlsplit(link)
             if parts.scheme != "https" or parts.hostname not in HOSTS or parts.username or parts.port:
                 raise ValueError("下载来源不在官方名单，请使用官网")
@@ -65,7 +70,12 @@ def download(client):
                         if f.tell() + len(chunk) > 1024**3:
                             raise ValueError("客户端文件过大")
                         f.write(chunk)
+                if r.headers.get("Content-Length") and not r.headers.get("Content-Encoding"):
+                    if pkg.stat().st_size != int(r.headers["Content-Length"]):
+                        raise ValueError("客户端包下载不完整")
                 break
+        if not pkg.exists():
+            raise ValueError("客户端下载跳转次数过多")
 
         def meta(key):
             return subprocess.check_output(
@@ -78,12 +88,19 @@ def download(client):
             not in {"wechat": {"wechat", "wechat-universal"}, "qq": {"linuxqq", "qq"}}[client]
         ):
             raise ValueError("下载的客户端包名或架构不符")
+        subprocess.run(
+            ["dpkg-deb", "--contents", str(pkg)],
+            check=True,
+            timeout=120,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
         target = dest / pkg.name
         os.replace(pkg, target)
         return target
 
 
-def perform(action, client):
+def perform(action, client, local=None):
     if action == "site":
         subprocess.Popen(["xdg-open", SITES[client]])
         return "已打开官方网站"
@@ -97,9 +114,11 @@ def perform(action, client):
     if path:
         raise ValueError("已检测到现有客户端，跳过下载")
     try:
-        pkg = download(client)
+        pkg = download(client, local)
     except (ValueError, KeyError, IndexError, OSError, subprocess.SubprocessError):
+        if local:
+            raise ValueError("无法校验本地安装包，请确认包名、架构及文件完整性")
         subprocess.Popen(["xdg-open", SITES[client]])
         return "自动下载或校验未成功，已打开官网，请选择对应架构的 deb"
     subprocess.Popen(["xdg-open", str(pkg)])
-    return "已下载，请在系统安装器中确认。文件位于 " + str(pkg)
+    return "已检查包名和架构，请在系统安装器中确认。文件位于 " + str(pkg)

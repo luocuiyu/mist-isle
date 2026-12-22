@@ -470,3 +470,11 @@ pre {
     min-height: 68px;
   }
 }
+#qr {
+  display: block;
+  margin: 12px auto;
+  max-width: 100%;
+  max-height: 42vh;
+  object-fit: contain;
+  image-rendering: pixelated;
+}

@@ -125,6 +125,7 @@ function clientLine(k) {
     maps[k] + " Linux",
     found ? "已检测到客户端" : "尚未安装",
     btn((found ? "launch:" : "fetch:") + k, found ? "打开客户端" : "下载并打开安装包") +
+      (found ? "" : flat("local:" + k, "本地安装包")) +
       flat("site:" + k, "官网"),
   );
 }
@@ -153,7 +154,7 @@ function draw() {
   const stats = [
     ["inbox", "收到消息", "inbound"],
     ["send", "回复轮次", "turns"],
-    ["tick", "确认送达", "bubbles_confirmed"],
+    ["tick", "已确认发送", "bubbles_confirmed"],
     ["clock", "待核对次数", "bubbles_uncertain"],
   ];
   const service = btn(
@@ -264,7 +265,11 @@ function draw() {
         '<p>需要另行配置并登录本机 OneBot 11 正向 WebSocket 服务。仅安装 QQ 无法自动回复。</p><div class="forms">' +
         field("ws", "WebSocket 地址", c.ws) +
         field("token", "访问令牌", "", "password", hint(c.token)) +
-        "</div>",
+        field("webui_key", "NapCat WebUI 令牌（可选）", "", "password", hint(c.webui_key)) +
+        '<div class="row">' +
+        btn("import-qq", "导入网关配置") +
+        btn("qq-login", "扫码登录 QQ") +
+        "</div></div><p>扫码仅适用于本机 NapCat WebUI（6099 端口）。登录后请保存通道设置，并检查工作概览中的连接状态。</p>",
     );
     html += card(
       head("启动方式") +
@@ -375,7 +380,7 @@ function hint(saved) {
 }
 function ledger(rows) {
   const labels = {
-    confirmed: "已送达",
+    confirmed: "已回显",
     acknowledged: "已核实",
     uncertain: "待核对",
     pending: "等待发送",
@@ -416,11 +421,56 @@ function confirmBox(title, fields, yes) {
 }
 const form = () =>
   page === "channels"
-    ? values("wechat qq mode reader writer alias reader_key writer_key ws token boot")
+    ? values("wechat qq mode reader writer alias reader_key writer_key ws token webui_key boot")
     : values("base key clear_key model quiet persona ordinary memory summary");
 async function refresh() {
   data = await rpc("status");
   draw();
+}
+async function openQQ() {
+  if (!data) await refresh();
+  page = "channels";
+  draw();
+  await act("qq-login");
+}
+async function scanQQ() {
+  const params = values("webui_key");
+  const status = await rpc("qq-login", params);
+  if (status.logged) return toast("QQ 已登录，请检查 OneBot 连接");
+  const dialog = $("dialog");
+  const done = confirmBox(
+    "使用手机 QQ 扫码",
+    '<img id="qr" alt="QQ 登录二维码"><p id="scan">请在手机上确认登录。二维码仅在本机显示。</p>',
+    "刷新二维码",
+  );
+  const qr = $("qr");
+  qr.src = status.image;
+  const expiry = setTimeout(() => {
+    $("qr").removeAttribute("src");
+    $("scan").textContent = "二维码已隐藏，请刷新后重新扫码。";
+  }, 90000);
+  let checking = false;
+  const timer = setInterval(async () => {
+    if (checking || !dialog.open) return;
+    checking = true;
+    try {
+      const s = await rpc("qq-state", params);
+      if (s.logged && dialog.open && $("qr") === qr) {
+        dialog.close("logged");
+        toast("QQ 已登录，请检查 OneBot 连接");
+      }
+    } catch (e) {
+      if ($("scan")) $("scan").textContent = e.message;
+      clearInterval(timer);
+    } finally {
+      checking = false;
+    }
+  }, 3500);
+  const again = await done;
+  clearInterval(timer);
+  clearTimeout(expiry);
+  $("fields").replaceChildren();
+  if (again) await scanQQ();
 }
 async function act(command) {
   if (busy) return;
@@ -463,7 +513,26 @@ async function act(command) {
       }
       params.index = arg === undefined ? -1 : +arg;
     }
-    if (["launch", "fetch", "site"].includes(op)) params.client = arg;
+    if (op === "qq-login") return await scanQQ();
+    if (
+      op === "import-qq" &&
+      !(await confirmBox(
+        "导入本机网关",
+        "<p>选择可信的 onebot11.json。将替换已保存的 QQ 地址和令牌，并读取同目录的 webui.json。未保存的表单内容会被丢弃。请先停止消息服务。</p>",
+        "选择配置",
+      ))
+    )
+      return;
+    if (
+      op === "local" &&
+      !(await confirmBox(
+        "本地安装包",
+        "<p>只选择来自腾讯官网的 deb。雾屿能检查包名、架构和解包结果，无法确认文件来源。</p>",
+        "选择安装包",
+      ))
+    )
+      return;
+    if (["launch", "fetch", "site", "local"].includes(op)) params.client = arg;
     if (op === "fetch") {
       if (
         !(await confirmBox(
@@ -516,7 +585,7 @@ async function act(command) {
       result = await rpc(op, params);
       if (result) toast(result);
     }
-    if (!["test", "launch", "probe", "repo", "fetch", "site"].includes(op)) await refresh();
+    if (!["test", "launch", "probe", "repo", "fetch", "site", "local"].includes(op)) await refresh();
   } catch (e) {
     toast(e.message);
   } finally {

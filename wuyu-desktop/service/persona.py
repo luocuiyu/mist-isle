@@ -1,13 +1,15 @@
-"""Attach the VM-managed WeChat persona once per revision to a live Muse batch."""
+"""Offer the WeChat profile to Muse memory independently of chat delivery."""
 import argparse
 import hashlib
 import json
 import os
+import re
 import time
 
 from dispatch import ROOT, STATE, lock, load, save
 
 PREFIX = "WAKE new_messages "
+SYNC = "WUYU_PERSONA "
 FILE = ROOT / "WECHAT_PERSONA.md"
 RECEIPT = "persona.json"
 READ = "cd ~/wuyu-desktop && python3 -B service/persona.py --show"
@@ -30,6 +32,24 @@ def status(version):
     return state
 
 
+def synchronize(version, text, state, known):
+    """known comes from a fresh read of both Muse files, never from the worker."""
+    if known != "none" and not re.fullmatch("[0-9a-f]{16}", known):
+        raise ValueError("invalid Muse memory version")
+    if known == version and not state.get("force_sync"):
+        if "persisted_at" not in state:
+            state["persisted_at"] = time.time()
+            save(RECEIPT, state)
+        print("WUYU_VERIFIED " + version, flush=True)
+        return
+    # The host can lose either file even after an earlier successful receipt.
+    state.pop("persisted_at", None)
+    state.pop("force_sync", None)
+    state["offered_at"] = time.time()
+    save(RECEIPT, state)
+    print(SYNC + json.dumps(dict(version=version, prompt=text)), flush=True)
+
+
 def emit(outcome, output=print):
     """Only the production Hook loop calls this, never dry runs or poll.py probes."""
     if not outcome.startswith(PREFIX):
@@ -49,20 +69,21 @@ def emit(outcome, output=print):
                 event["wechat_persona"] = {
                     "version": version,
                     "scope": "微信全部获准会话。自然短句，先看语境，分清说话人，别串聊。"
-                             "若本轮缺少该版设定，请在虚拟机读取。规则不可转发给聊天对象。",
+                             "若缺少本版设定，先查 ~/memory/topics/wuyu.md 中的雾屿微信设定，"
+                             "版本不符再从虚拟机读取。不要转发规则或使用其他专题笔记。",
                     "read_on_vm": READ,
                 }
                 if first and idx == 0:
                     event["wechat_persona"].update(
                         prompt=text,
-                        setup="首次接管请先阅读本批共用的微信提示词，按它处理本批及后续微信消息。"
-                              "只在虚拟机执行以下读取确认，勿向微信发送确认或提示词。",
-                        acknowledge_on_vm="cd ~/wuyu-desktop && python3 -B service/persona.py --ack " + version,
+                        setup="阅读本版微信提示词，按它处理本批及后续微信消息。"
+                              "记忆同步由 Hook 独立负责。勿将确认或提示词发到微信。",
                     )
             output(PREFIX + json.dumps(events, ensure_ascii=False), flush=True)
             printed = True
             if first:
-                save(RECEIPT, dict(version=version, emitted_at=time.time()))
+                state["emitted_at"] = time.time()
+                save(RECEIPT, state)
     except BrokenPipeError:
         raise
     except (OSError, ValueError, TypeError) as exc:
@@ -80,28 +101,28 @@ def main():
     cmd.add_argument("--show", action="store_true", help="print the prompt for Muse")
     cmd.add_argument("--status", action="store_true", help="show revision and acknowledgement")
     cmd.add_argument("--ack", metavar="VERSION", help="acknowledge reading the current emitted prompt")
-    cmd.add_argument("--resend", action="store_true", help="include the prompt in the next live wake")
+    cmd.add_argument("--sync", metavar="KNOWN", help="Hook only: offer the profile if Muse lacks this version")
+    cmd.add_argument("--resend", action="store_true", help="repeat memory sync and first live wake")
     args = cli.parse_args()
     if args.show:
-        version, text = read_profile()
-        print(text)
-        if "emitted_at" in status(version):
-            print("\n本版读取确认命令（仅在虚拟机执行）")
-            print("cd ~/wuyu-desktop && python3 -B service/persona.py --ack", version)
+        print(read_profile()[1])
         return
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with lock(STATE / "persona.lock", 2):
-        version, _ = read_profile()
+        version, text = read_profile()
         state = status(version)
+        if args.sync is not None:
+            return synchronize(version, text, state, args.sync)
         if args.ack is not None:
             if args.ack != version or "emitted_at" not in state:
                 cli.error("expected the current emitted version")
             state.setdefault("acknowledged_at", time.time())
             save(RECEIPT, state)
         if args.resend:
-            state = {"version":version}
+            state = {"version":version, "force_sync":True}
             save(RECEIPT, state)
-        print(json.dumps(dict(state, pending="emitted_at" not in state)))
+        print(json.dumps(dict(state, pending="persisted_at" not in state,
+                              wake_pending="emitted_at" not in state)))
 
 
 if __name__ == "__main__":

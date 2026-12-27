@@ -60,6 +60,17 @@ class PersonaTests(unittest.TestCase):
         self.assertNotIn("prompt", self.wake()[0]["wechat_persona"])
         self.assertNotIn("提示词", (self.state / persona.RECEIPT).read_text())
 
+    def test_short_summary_once_per_later_batch(self):
+        self.file.write_text("微信设定摘要："+"简"*260+"\n私有正文",encoding="utf8")
+        self.assertIn("prompt", self.wake()[0]["wechat_persona"])
+        a,b=self.wake()
+        self.assertEqual(a["wechat_persona"]["summary"],"简"*240)
+        self.assertNotIn("prompt",a["wechat_persona"])
+        self.assertNotIn("summary",b["wechat_persona"])
+        self.file.write_text("新版无摘要",encoding="utf8")
+        self.assertIn("prompt",self.wake()[0]["wechat_persona"])
+        self.assertNotIn("summary",self.wake()[0]["wechat_persona"])
+
     def test_read_only_and_explicit_ack(self):
         self.assertIn("自然一点",self.cli("--show").stdout)
         self.assertTrue(json.loads(self.cli("--status").stdout)["pending"])

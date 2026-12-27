@@ -14,6 +14,9 @@ END = "<!-- wuyu-wechat:end -->"
 TOPIC = Path("memory/topics/wuyu.md")
 INDEX = Path("MEMORY.md")
 LABEL = "微信设定摘要："
+LINK = ("## 雾屿微信设定入口\n"
+        "仅用于微信。主人询问微信设定、版本、语气或人格时，先读取 ~/memory/topics/wuyu.md "
+        "中雾屿微信设定的最新版本和正文，说明人格与互动习惯。名单和权限另查当前配置。")
 
 
 def revision(text):
@@ -61,7 +64,10 @@ def verified(home):
     # Skip the marker and title, preserving all original line breaks in the profile.
     text = topic.split("\n", 2)[-1].removesuffix("\n" + END)
     expected = blocks(text)
-    if topic != wrap(expected[TOPIC]) or section(read(home / INDEX)) != wrap(expected[INDEX]):
+    # Some Muse installations only allow the native editor to touch MEMORY.md.
+    # Accept an explicitly provisioned, version-independent pointer in that case.
+    index = section(read(home / INDEX))
+    if topic != wrap(expected[TOPIC]) or index not in (wrap(expected[INDEX]), wrap(LINK)):
         return "none"
     return revision(text)
 
@@ -103,6 +109,8 @@ def install(home, record, known):
                 raise ValueError("memory outside Muse home")
             old = read(path)
             current = section(old)
+            if name == INDEX and current == wrap(LINK):
+                continue
             if current:
                 new = old.replace(current, wrap(body), 1)
             else:
@@ -122,8 +130,12 @@ def main():
     parser = argparse.ArgumentParser()
     action = parser.add_mutually_exclusive_group(required=True)
     action.add_argument("--version", action="store_true", help="read back both files and print version or none")
+    action.add_argument("--index-template", action="store_true", help="print the fixed entry for the Muse memory editor")
     action.add_argument("--install", metavar="KNOWN", help="install the VM record if memory is unchanged")
     args = parser.parse_args()
+    if args.index_template:
+        print(wrap(LINK))
+        return
     try:
         home = Path.home()
         print(verified(home) if args.version else install(home, json.load(sys.stdin), args.install))

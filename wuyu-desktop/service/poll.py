@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Muse Hook protocol. Never open a chat while holding poll.lock."""
 import argparse
+import copy
 import json
 import os
 import subprocess
@@ -9,7 +10,7 @@ import time
 from pathlib import Path
 
 from dispatch import (STATE, ROOT, config, transaction, lock, ui_lock, save, load,
-                      observe, ready, recover, log)
+                      observe, ready, recover, log, rank)
 import listener
 
 _CHILD = None
@@ -22,13 +23,19 @@ def sample(names):
     return {c:vars(s) for c,s in snap.chats.items() if c in names and s.preview is not None}
 
 
+def due_recovery(st, now):
+    job = st.get("recovery") if isinstance(st,dict) else None
+    return (isinstance(job,dict) and isinstance(job.get("retry",0),(float,int))
+            and isinstance(job.get("ts"),(float,int)) and "id" in job and "expand" in job
+            and job.get("retry",0) <= now and now-job["ts"] < 25)
+
+
 def recover_one():
     try:
         with lock(STATE/"recovery.lock", 0):
             with transaction() as (states, cfg, roles):
-                tasks = [(s["recovery"],c) for c,s in states.items() if s.get("recovery")
-                         and s["recovery"].get("retry",0)<=time.time()
-                         and roles.get(c)=="group" and time.time()-s["recovery"]["ts"]<25]
+                tasks = [(s["recovery"],c) for c,s in states.items()
+                         if roles.get(c)=="group" and due_recovery(s,time.time())]
                 if not tasks:
                     return
                 task, chat = min(tasks, key=lambda t:t[0]["ts"])
@@ -83,18 +90,28 @@ def tick():
     if load("health.json", {}).get("fail_streak"):
         save("health.json", dict(fail_streak=0, alerted=False))
     now = time.time()
+    events = []
     with transaction(.15) as (states, cfg, roles):
-        for chat, row in rows.items():
-            if chat not in roles:
+        for chat in (states.keys() | rows.keys()) & roles.keys():
+            # Commit only a complete observation + decision for this chat.
+            try:
+                st = copy.deepcopy(states.get(chat, {}))
+                if chat in rows and st.get("scanned_at",0) <= start:
+                    observe(st, chat, roles[chat], rows[chat], now, cfg.get("account","Muse"),
+                            cfg.get("participation_groups"))
+                batch = ready({chat:st}, roles, now, rows)
+            except Exception as exc:
+                log("delivery.jsonl",chat=chat,action="chat_error",reason=type(exc).__name__)
                 continue
-            st = states.setdefault(chat,{})
-            if st.get("scanned_at",0) > start:
-                continue  # A fresher pre-send sample committed while we were reading.
-            observe(st, chat, roles[chat], row, now, cfg.get("account","Muse"))
-        events = ready(states, roles, now, rows)
-        needed = any(s.get("recovery") and s["recovery"].get("retry",0)<=now for s in states.values())
+            states[chat] = st
+            events.extend(batch)
+        needed = any(due_recovery(s, now) for s in states.values())
+    events.sort(key=rank)
     if needed:
-        launch()
+        try:
+            launch()
+        except OSError as exc:
+            log("delivery.jsonl",action="recovery_error",reason=type(exc).__name__)
     return "WAKE new_messages " + json.dumps(events,ensure_ascii=False) if events else "SILENT no_change"
 
 

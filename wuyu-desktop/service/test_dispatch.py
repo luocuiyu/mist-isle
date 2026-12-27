@@ -9,7 +9,11 @@ from pathlib import Path
 from unittest.mock import patch
 import dispatch as d
 import delivery as sender
+import context_read
+import subprocess
 import poll
+
+real_fresh = sender.fresh
 
 
 def row(text, n=0, tag=False):
@@ -199,6 +203,71 @@ class Tests(unittest.TestCase):
         self.assertNotIn("pending",self.st("g"))
         self.assertFalse(self.send(fp,chat="g")["ok"])
 
+    def test_withdraw_one_speaker_keeps_other(self):
+        self.ask("g","甲: @Muse 周末玩什么？")
+        old=self.ask("g","乙: @Muse 天气呢？")
+        self.rows["g"]=row("乙: 算了我弄好了")
+        self.advance(.1)
+        event=self.advance()[0]
+        self.assertEqual([q["sender"] for q in event["questions"]],["甲"])
+        self.assertFalse(self.send(old,chat="g")["ok"])
+        self.rows["g"]=row("甲: 已经解决了")
+        self.advance(.3)
+        self.assertNotIn("pending",self.st("g"))
+
+    def test_revision_for_clarification(self):
+        fp=self.ask("g","甲: @Muse 看日志")
+        self.rows["g"]=row("甲: 更正一下，是昨天的日志")
+        self.advance(.1)
+        event=self.advance()[0]
+        self.assertEqual(event["supersedes"],fp)
+        self.assertIn("昨天",event["latest_related_content"])
+
+    def test_opt_in_low_priority_and_preemption(self):
+        cfg=json.loads(d.CFG.read_text())
+        cfg["participation_groups"]=["g"]
+        d.CFG.write_text(json.dumps(cfg))
+        self.rows["g"]=self.rows["b"]=row("甲: 大家觉得周末去哪玩？",1)
+        self.rows["me"]=row("hello",1)
+        with patch.object(poll,"sample",return_value=self.rows):
+            poll.tick()
+            with patch("time.time",return_value=time.time()+1):
+                events=json.loads(poll.tick().split(" ",2)[2])
+            self.assertEqual([e["chat"] for e in events],["me","g"])
+            self.assertEqual(events[-1]["channel"],"ambient")
+            self.assertEqual(d.lifetime(self.st("g")["pending"]),20)
+            self.rows["g"]=row("乙: @Muse 看新问题",2)
+            poll.tick()
+            self.assertEqual(self.st("g")["pending"]["channel"],"A")
+            self.assertFalse(self.send(events[-1]["trigger"]["fp"],chat="g")["ok"])
+
+    def test_inline_context_skips_batch_and_falls_back(self):
+        self.rows["me"]=row("hi",1)
+        self.advance(.1)
+        batch=self.advance()
+        raw=context_read.PREFIX+json.dumps(batch)
+        mock=subprocess.CompletedProcess([],0,stdout=json.dumps({"messages":["text"]}))
+        with patch.object(context_read.subprocess,"run",return_value=mock) as run:
+            many=context_read.PREFIX+json.dumps(batch*2)
+            self.assertEqual(context_read.enrich(many,2,d.log),many)
+            run.assert_not_called()
+            self.assertIn("fulltext",context_read.enrich(raw,2,d.log))
+            mock.stdout='{"obsolete":true}'
+            self.assertIsNone(context_read.enrich(raw,2,d.log))
+            run.side_effect=subprocess.TimeoutExpired("read",1)
+            self.assertEqual(context_read.enrich(raw,2,d.log),raw)
+
+    def test_memory_only_for_current_chat(self):
+        self.rows["me"]=row("记住：喜欢无糖咖啡",1)
+        self.advance(.1)
+        self.assertEqual(self.advance()[0]["chat_memory"]["action"],"saved")
+        self.rows["g"]=row("甲: @Muse 查看本群记忆",1)
+        self.rows["me"]=row("查看记忆",2)
+        self.advance(.1)
+        result={e["chat"]:e["chat_memory"] for e in self.advance()}
+        self.assertIn("喜欢无糖咖啡",result["me"]["notes"])
+        self.assertNotIn("喜欢无糖咖啡",result["g"]["notes"])
+
     def test_recovery(self):
         self.rows["g"]=row("乙: 结尾",2,True)
         self.advance(.2)
@@ -206,6 +275,51 @@ class Tests(unittest.TestCase):
             st=states["g"]
             d.recover(st,"g",st["recovery"],["@Muse 出题","结尾"],self.now)
         self.assertEqual(self.advance()[0]["channel"],"B")
+
+    def test_stale_preview_on_reconnect_and_midnight(self):
+        self.now=time.mktime((2026,12,27,0,1,10,0,0,-1))
+        self.rows["g"]=dict(row("甲: @Muse 旧消息",1),clock_label="23:58")
+        self.rows["me"]=dict(row("稍早的消息",1),clock_label="23:59")
+        self.advance(.1)
+        event,=self.advance()
+        self.assertEqual(event["chat"],"me")
+        self.assertEqual(self.st("g")["last_drop"],"stale_preview")
+        self.assertLess(event["expires_at"]-self.now,50)
+        self.advance(51)
+        self.assertNotIn("pending",self.st())
+
+    def test_no_recovery_across_unknown_correction(self):
+        self.rows["g"]=row("乙: 更正一下，只回蓝色",2,True)
+        self.advance(.2)
+        with d.transaction() as (states,_,roles):
+            st=states["g"]
+            d.recover(st,"g",st["recovery"],["@Muse 红色","更正一下，只回蓝色"],self.now)
+        self.assertFalse(self.advance())
+        self.assertNotIn("pending",self.st("g"))
+
+    def test_followup_uses_current_query_without_replaying_memory_command(self):
+        self.ask("g","甲: @Muse 记住本群：吉祥物是海星")
+        self.rows["g"]=row("甲: 更正一下，只问吉祥物叫什么",2)
+        self.advance(.1)
+        result=self.advance()[0]["chat_memory"]
+        self.assertEqual(result,dict(action="context",notes=["吉祥物是海星"]))
+
+    def test_new_worker_can_clear_dead_older_claim_only_under_ui_lock(self):
+        first=self.ask()
+        with d.transaction() as (states,_,roles):
+            states["me"]["sending"]=dict(id=first,content="old",ts=self.now,ttl=95)
+        self.assertEqual(self.send(first)["result"],"already_claimed")
+        current=self.ask("me","corrected")
+        self.assertFalse(self.send(first)["ok"])
+        self.assertTrue(self.send(current)["ok"])
+        self.assertEqual(self.st()["echoes"][-1]["content"],"old")
+        self.assertFalse(self.send(current)["ok"])
+
+    def test_incomplete_list_cannot_verify_unique_send_target(self):
+        snap=sender.listener.Snapshot.from_rows([["me","msg"]])
+        with patch.object(sender.listener,"conversations",return_value=("ok",snap,"partial")):
+            with self.assertRaises(sender.Rejected):
+                real_fresh("me")
 
     def test_delayed_read(self):
         self.rows["g"]=row("乙: 结尾",2,True)
@@ -226,6 +340,51 @@ class Tests(unittest.TestCase):
         fp=self.ask()
         self.advance(125)
         self.assertFalse(self.send(fp)["ok"])
+
+    def test_old_group_turn_cannot_break_other_chats(self):
+        fp=self.ask("g","甲: @Muse 帮我看看")
+        self.rows["g"]=row("乙: 普通插话",2)
+        self.rows["me"]=row("new",1)
+        self.advance(65)
+        self.assertEqual([e["chat"] for e in self.advance()],["me"])
+        self.assertEqual(self.st("g")["pending"]["event_id"],fp)
+        self.advance(55)
+        self.assertEqual(self.st("g")["last_drop"],"expired")
+
+    def test_bad_chat_rolls_back_only_that_observation(self):
+        self.rows["me"]=row("hi",1)
+        self.rows["g"]=row("甲: @Muse 好",1)
+        def broken(st,chat,*args):
+            if chat=="g":
+                st["muted"]=True
+                raise KeyError("pending")
+            d.observe(st,chat,*args)
+        with patch.object(poll,"sample",return_value=self.rows), patch.object(poll,"observe",broken):
+            self.assertIn("SILENT",poll.tick())
+            with patch("time.time",return_value=time.time()+1):
+                outcome=poll.tick()
+            self.assertEqual([e["chat"] for e in json.loads(outcome.split(" ",2)[2])],["me"])
+        self.assertNotIn("muted", self.st("g"))
+        self.assertIn("chat_error",(self.home/"delivery.jsonl").read_text())
+
+    def test_new_version_can_wake_before_old_send_releases(self):
+        fp=self.ask()
+        def supersede(guard):
+            self.rows["me"]=row("correction",2)
+            self.advance(.1)
+            new=self.advance(.2)[0]
+            self.assertEqual(new["supersedes"],fp)
+            guard()
+            self.fail("obsolete send passed final guard")
+        self.assertFalse(self.send(fp,supersede)["ok"])
+        self.assertEqual(self.st()["pending"]["trigger"]["text"],"correction")
+
+    def test_latest_six_senders_win(self):
+        for i,who in enumerate(["a","b","c","d","e","f","g","a"]):
+            self.rows["g"]=row(f"{who}: @Muse {i}",i+1)
+            self.advance(.06)
+        events=self.advance()
+        self.assertEqual([q["sender"] for q in events[0]["questions"]],list("cdefga"))
 
     def test_outside_list(self):
         with patch.object(poll,"sample",return_value={"outside":row("private")}):

@@ -17,6 +17,8 @@ CFG = Path(os.environ.get("WUYU_CONFIG") or ROOT / "config.json")
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(ROOT / "adapter"))
 import group_trigger as engine
+import topic
+import chat_memory
 
 STOP = re.compile(r"不要回复|别回复|不要回了|别回了|不用回复|停止回复")
 UI = os.environ.get("WUYU_UI_LOCK", "/tmp/wuyu-ui.lock")
@@ -88,12 +90,19 @@ def transaction(timeout=1):
         for c in list(states):
             if c not in roles:
                 del states[c]
+                continue
+            allowed = cfg.get("participation_groups", [])
+            p = states[c].get("pending") if isinstance(states[c], dict) else None
+            if (isinstance(p,dict) and p.get("channel")=="ambient" and
+                    (not isinstance(allowed,list) or c not in allowed)):
+                cancel(states[c], time.time(), "participation_disabled")
         yield states, cfg, roles
         if states != before:
             save("engine_state.json", states)
             for key, name in [("pending","pending"), ("mention_ctx","mention_ctx"),
                               ("snapshot","snapshot"), ("processed","processed_at_fps")]:
-                save(name + ".json", {c:s[key] for c,s in states.items() if s.get(key)})
+                save(name + ".json", {c:s[key] for c,s in states.items()
+                                     if isinstance(s,dict) and s.get(key)})
 
 
 def normalize(text):
@@ -125,25 +134,43 @@ def cancel(st, now, reason):
     st["last_drop"] = reason
 
 
-def version(st, now, previous, role):
+def latest_possible(row, now):
+    """WeChat shows local HH:MM. Bound age by the END of the displayed minute."""
+    label = row.get("clock_label", "")
+    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", label):
+        return now
+    h, m = map(int, label.split(":"))
+    t = time.localtime(now)
+    minutes = (t.tm_hour - h) * 60 + t.tm_min - m
+    if minutes < 0:
+        if t.tm_hour != 0 or h != 23:
+            return now
+        minutes += 1440
+    return min(now, int(now) - t.tm_sec - minutes * 60 + 60)
+
+
+def version(st, now, previous, role, observed=None):
     p = st["pending"]
     p["role"] = role
     p["event_id"] = secrets.token_hex(16)
     p["created"] = now
+    p["message_time_bound"] = now if observed is None else observed
     p["behind"] = 0
     p.pop("issued", None)
     if previous.get("issued"):
         st["require_fp_until"] = now + MAX_AGE
+        p["supersedes"] = previous.get("event_id")
     first = previous.get("burst_at", now) if not previous.get("issued") else now
     p["burst_at"] = first
-    p["due_at"] = min(first + MAX_HOLD, now + HOLD)
+    p["due_at"] = min(first + MAX_HOLD, now + (.15 if p.get("supersedes") else HOLD))
     st.pop("recovery", None)
 
 
-def observe(st, chat, role, row, now, actor="Muse"):
+def observe(st, chat, role, row, now, actor="Muse", participation_groups=None):
     """Fast path. Queue only missing group mentions for desktop recovery."""
     if row.get("preview") is None:
         return
+    expire(st, now)
     old = st.get("snapshot")
     prev_time = st.get("scanned_at", now)
     if old is None:
@@ -166,14 +193,32 @@ def observe(st, chat, role, row, now, actor="Muse"):
         st.update(snapshot=row.copy(), scanned_at=now)
         log("delivery.jsonl", chat=chat, action="echo_filtered")
         return
-    if group and changed and STOP.search(text):
+    if changed and STOP.search(engine.body(text)):
         cancel(st, now, "muted")
-        st.update(snapshot=row.copy(), scanned_at=now, muted=True)
+        st.update(snapshot=row.copy(), scanned_at=now, muted=group)
+        return
+    observed = latest_possible(row, now)
+    if now - observed >= MAX_AGE:
+        cancel(st, now, "stale_preview")
+        st.update(snapshot=row.copy(), scanned_at=now)
+        log("delivery.jsonl", chat=chat, action="stale_preview")
         return
     if group and st.get("muted") and not engine.mention(text):
         st.update(snapshot=row.copy(), scanned_at=now)
         return
     previous = copy.deepcopy(st.get("pending", {}))
+    if group and changed and previous.get("channel") == "ambient":
+        cancel(st, now, "conversation_advanced")
+        previous = {}
+    if changed and previous and topic.withdrawn(previous, who if group else chat, text, actor, now):
+        others = topic.remaining(previous, who, now) if group else []
+        cancel(st, now, "withdrawn")
+        st.update(snapshot=row.copy(), scanned_at=now)
+        if others:
+            for item in others:
+                engine.merge(st, item)
+            version(st, now, previous, role, previous.get("message_time_bound", previous["created"]))
+        return
     if group:
         if changed and st.get("recovery"):
             job = st["recovery"]
@@ -185,7 +230,8 @@ def observe(st, chat, role, row, now, actor="Muse"):
         ctx = st.get("mention_ctx") or {}
         if (not previous and ctx.get("source")=="A" and who and who==ctx.get("sender")
                 and not ctx.get("used") and 0 < now-ctx.get("at_ts",0) <= engine.WINDOW
-                and not engine.mention(text) and engine.DIRECT.search(engine.body(text))
+                and not engine.mention(text)
+                and (engine.DIRECT.search(engine.body(text)) or topic.clarification(text))
                 and ctx.get("answered") and not st.get("muted")):
             engine.merge(st,ctx["trigger"])
         # A newer direct question must not be hidden by a previous higher priority.
@@ -199,10 +245,16 @@ def observe(st, chat, role, row, now, actor="Muse"):
             if saved:
                 st["last_self_send"] = saved
         triggered = result["triggered"]
+        if (changed and not triggered and not result["reads"] and now-observed < 20 and
+                topic.invited(st, chat, who, text, now, actor, participation_groups)):
+            engine.install(st, dict(text=text, fp=engine.fingerprint(chat,text),
+                                    sender=who, source="ambient", ts=now, priority=2))
+            st["last_invite_at"] = now
+            triggered = True
         if result["reads"] and not engine.mention(text) and not triggered:
             st["recovery"] = dict(id=secrets.token_hex(8), ts=now, delta=delta,
                                   old_text=re.split("[:：]",old["preview"] or "",1)[-1].strip(),
-                                  previous=prev_time, row=row, tries=0,
+                                  previous=prev_time, row=row, tries=0, actor=actor,
                                   expand=20 in result["reads"], rising=rising)
     else:
         st.update(snapshot=row.copy(), scanned_at=now)
@@ -213,12 +265,12 @@ def observe(st, chat, role, row, now, actor="Muse"):
     if changed:
         st["previews"] = (st.get("previews", []) + [row["preview"]])[-6:]
     if triggered:
-        version(st, now, previous, role)
+        version(st, now, previous, role, observed)
         log("preview_events.jsonl", chat=chat, t=now, unread_delta=delta,
             content=text, sender=who if group else chat, event_id=st["pending"]["event_id"])
-    elif group and changed and previous:
+    elif group and changed and previous and st.get("pending"):
         p = st["pending"]
-        p["behind"] = p.get("behind", 0) + max(1, delta)
+        p["behind"] = topic.distance(p, who, text, delta)
         if p["behind"] >= DRIFT:
             recovery = st.get("recovery")
             cancel(st, now, "conversation_advanced")
@@ -226,9 +278,17 @@ def observe(st, chat, role, row, now, actor="Muse"):
                 st["recovery"] = recovery
 
 
+def lifetime(p):
+    return 20 if p.get("channel") == "ambient" else MAX_AGE
+
+
+def deadline(p):
+    return p.get("message_time_bound", p.get("created", p.get("due_at", 0))) + lifetime(p)
+
+
 def expire(st, now):
     p = st.get("pending")
-    if p and now - p.get("created", p.get("due_at", 0)) > MAX_AGE:
+    if p and now >= deadline(p):
         cancel(st, now, "expired")
     if now - st.get("recovery", {}).get("ts", now) > 25:
         st.pop("recovery", None)
@@ -247,11 +307,16 @@ def event(chat, st, role):
     questions = {}
     for item in p.get("events", []):
         if item["ts"] >= p["created"]-15 and item.get("sender"):
+            questions.pop(item["sender"], None)
             questions[item["sender"]] = item["text"]
+    latest = p.get("latest_related_content")
     return dict(chat=chat, role=role, **st["snapshot"], trigger=t, sender=p["sender"],
+                chat_memory=chat_memory.context(STATE, chat, role, t["sender"], latest or t["text"],
+                                                source="followup" if latest else t["source"]),
                 questions=[dict(sender=k,text=v) for k,v in list(questions.items())[-6:]],
                 latest_related_content=p.get("latest_related_content"),
                 priority=p["priority"], channel=p["channel"], due_at=p["due_at"],
+                supersedes=p.get("supersedes"), expires_at=deadline(p),
                 reply_input=p["reply_input"], followup=p.get("followup"),
                 context_msgs=full or st.get("previews", []),
                 context_source="fulltext" if full else "preview",
@@ -259,12 +324,18 @@ def event(chat, st, role):
                          "仅处理当前版本，过期则停止。成功已自动回写。")
 
 
+def rank(e):
+    return (-e["priority"], not bool(e.get("supersedes")), e["due_at"])
+
+
 def ready(states, roles, now, visible):
     result = []
     for chat, st in states.items():
         expire(st, now)
         p = st.get("pending")
-        if not p or chat not in visible or st.get("sending") or st.get("muted"):
+        if not p or chat not in visible or st.get("muted"):
+            continue
+        if st.get("sending") and st["sending"].get("id") == p.get("event_id"):
             continue
         if p.get("role") != roles[chat] or not p.get("event_id"):
             cancel(st, now, "old_format_or_role_change")
@@ -274,7 +345,7 @@ def ready(states, roles, now, visible):
         p["issued"] = now
         result.append(event(chat, st, roles[chat]))
         log("decisions.jsonl", chat=chat, pending=p, lag=round(now-p["created"],3))
-    return sorted(result, key=lambda e:(-e["priority"],e["due_at"]))
+    return sorted(result, key=rank)
 
 
 def recover(st, chat, task, msgs, now):
@@ -301,6 +372,12 @@ def recover(st, chat, task, msgs, now):
     if not hits:
         return
     idx, text, key = hits[-1]
+    # B cannot establish authorship. Never restore a buried question across
+    # a correction, a withdrawal or a request to stop in the same batch.
+    if any(topic.clarification(s) or topic.retraction(s, task.get('actor', 'Muse'))
+           or STOP.search(engine.body(s)) for s in msgs[idx+1:]):
+        log("delivery.jsonl", chat=chat, action="ambiguous_followup")
+        return
     old = copy.deepcopy(st.get("pending", {}))
     if old.get("created",0) > task["ts"]:
         return
@@ -311,7 +388,7 @@ def recover(st, chat, task, msgs, now):
                             ts=task["ts"], priority=9))
     p = st["pending"]
     p["context_msgs"] = msgs[-20:]
-    version(st, task["ts"], old, "group")
+    version(st, task["ts"], old, "group", latest_possible(task["row"], task["ts"]))
     # A burst already present when the mention was detected should not count
     # as later drift. Count only new chatter after the captured preview.
     p["behind"] = task.get("later",0)

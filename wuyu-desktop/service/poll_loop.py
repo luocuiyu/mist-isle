@@ -12,6 +12,7 @@ def main():
     os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
     from poll import tick, STATE, lock, log
     from persona import emit
+    from context_read import enrich
     STATE.mkdir(exist_ok=True, parents=True)
     end = time.monotonic()+49
     scans = 0
@@ -34,6 +35,9 @@ def main():
                     time.sleep(.5)
                 scans += 1
                 if outcome.startswith("WAKE "):
+                    outcome = enrich(outcome, end-time.monotonic(), log)
+                    if outcome is None:
+                        continue  # Superseded during the desktop read. Scan for the new version.
                     emit(outcome)
                     return
                 time.sleep(max(0,t+.25-time.monotonic()))

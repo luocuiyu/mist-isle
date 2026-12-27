@@ -1,6 +1,7 @@
 """Muse group decision engine. No desktop, network or message sending."""
 import hashlib
 import re
+import topic
 
 def configure(account="Muse", owner=""):
     """Configure local display names. A group nickname is never an authorization token."""
@@ -15,7 +16,7 @@ def configure(account="Muse", owner=""):
 
 
 configure()
-QUOTE = re.compile(r"(?:^|\n)引用 (.+?) 的消息\s*[:：]\s*(.*)", re.S)
+QUOTE = topic.QUOTE
 DIRECT = re.compile(r"回答我|在吗|[?？]$")
 WINDOW, COOLDOWN, TTL = 15, 8, 3600
 
@@ -28,8 +29,7 @@ def join_pages(older, newer):
     return newer
 
 
-def body(text):
-    return QUOTE.split(text, maxsplit=1)[0].strip()
+body = topic.body
 
 
 def mention(text):
@@ -101,7 +101,9 @@ def follow(state, ev, adjacent=False):
         return False
     if not ev["sender"] or ev["sender"] != ctx["sender"] or ctx["sender"] == "unknown":
         return False
-    if ev.get("handled") or mention(ev["content"]) or not DIRECT.search(body(ev["content"])):
+    content = body(ev["content"])
+    if ev.get("handled") or mention(ev["content"]) or not (
+            DIRECT.search(content) or topic.clarification(content)):
         return False
     ctx["used"] = ev["handled"] = True
     item = dict(ev, inferred=ctx.get("inferred", False))
@@ -131,8 +133,7 @@ def scan(state, chat, cur, now, read):
     old = state.get("snapshot")
     previous_scan = state.get("scanned_at", now)
     state.update(snapshot=cur.copy(), scanned_at=now)
-    if state.get("pending", {}).get("due_at", now) < now - 60:
-        state.pop("pending")
+    # Production expiry belongs to dispatch.expire(), including version invalidation.
     if old is None:
         return result
     delta = cur["unread"] - old["unread"]

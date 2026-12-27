@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """listener.py 单元测试：权限判定 + diff + 预览解析（mock 数据，不依赖桌面）。"""
 import unittest
+from unittest.mock import Mock, patch
+import listener
 
 from listener import Change, Snapshot, diff, judge, mentions, parse_preview
 
@@ -10,6 +12,24 @@ def snap(rows, allowlist=None):
 
 
 class TestParsePreview(unittest.TestCase):
+    def test_partial_row_and_clock_label(self):
+        entries = Mock()
+        entries.get_child_count.return_value = 2
+        good = Mock()
+        good.get_name.return_value = "群\n[2条] 甲: 更正一下\n10:41\n消息免打扰\n"
+        entries.get_child_at_index.side_effect = [RuntimeError(), RuntimeError(), good]
+        with patch.object(listener, "_entries", entries), patch.object(listener, "_ensure_env"), \
+             patch.dict("sys.modules", wxcal=Mock(_atspi=Mock(return_value=[Mock()]))):
+            status, view, detail = listener.conversations(["群"])
+        self.assertEqual((status, detail), ("ok","partial"))
+        self.assertEqual(view.chats["群"].clock_label, "10:41")
+        self.assertEqual(view.chats["群"].unread, 2)
+
+    def test_bad_preview_does_not_hide_neighbor(self):
+        view = snap([["甲", None], ["乙", "正常", "昨天"]])
+        self.assertIsNone(view.chats["甲"].preview)
+        self.assertEqual(view.chats["乙"].clock_label, "")
+
     def test_unread_badge(self):
         self.assertEqual(parse_preview(["[3条] 张三：你好"]), ("张三：你好", 3, False))
 

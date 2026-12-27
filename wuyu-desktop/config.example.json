@@ -2,6 +2,7 @@
   "account": "Muse",
   "owner": "",
   "roles": {},
+  "participation_groups": [],
   "groups": {
     "测试": "group"
   },

@@ -5,7 +5,11 @@ umask 077
 if [[ ${1:-} != --sync-only ]]; then
   source "${HATCH_HOOK_RUNTIME:?Muse Hook runtime required}"
 fi
-helper="$(dirname -- "$0")/muse_persona.py"
+# The Muse runtime may execute a temporary copy of this script.
+helper="$HOME/hooks/scripts/muse_persona.py"
+if [[ ! -f "$helper" ]]; then
+  helper="$(dirname -- "$0")/muse_persona.py"
+fi
 vm() {
   if [[ -x "$HOME/workspace/wuyu-service/vm_ssh.sh" ]]; then
     "$HOME/workspace/wuyu-service/vm_ssh.sh" "$1"

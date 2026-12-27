@@ -3,7 +3,7 @@ import json
 import time
 
 from dispatch import (transaction, ui_lock, normalize, observe, expire, log,
-                      MAX_AGE, engine, cancel)
+                      deadline, engine, cancel)
 import listener
 
 
@@ -11,11 +11,11 @@ class Rejected(Exception):
     pass
 
 
-def validate(st, role, fp, now, active=False):
+def validate(st, role, fp, now, active=False, before_lock=False):
     p = st.get("pending",{})
     if not p or p.get("role") != role or not p.get("issued") or st.get("muted"):
         raise Rejected("no_current_event")
-    if now - p["created"] > MAX_AGE:
+    if now >= deadline(p):
         raise Rejected("expired")
     if fp is not None and fp != p["event_id"]:
         raise Rejected("superseded")
@@ -25,13 +25,16 @@ def validate(st, role, fp, now, active=False):
         if st.get("sending",{}).get("id") != p["event_id"]:
             raise Rejected("claim_lost")
     elif st.get("sending"):
-        raise Rejected("already_claimed")
+        # A newer revision may wait for an older worker to release the desktop.
+        # A claim for the same event must never cause a second attempt.
+        if not before_lock or st["sending"]["id"] == p["event_id"]:
+            raise Rejected("already_claimed")
     return p["event_id"]
 
 
 def fresh(chat):
-    ok, snap, _ = listener.conversations([chat])
-    row = snap.chats.get(chat) if ok=="ok" and snap else None
+    ok, snap, detail = listener.conversations([chat])
+    row = snap.chats.get(chat) if ok=="ok" and snap and detail!="partial" else None
     if not row or row.preview is None:
         raise Rejected("missing_or_ambiguous_chat")
     return vars(row)
@@ -48,9 +51,16 @@ def check_row(chat, fp, active=False):
             raise Rejected("not_allowed")
         expire(st,now)
         if st.get("scanned_at",0) <= start:
-            observe(st,chat,roles[chat],row,now,cfg.get("account","Muse"))
+            observe(st,chat,roles[chat],row,now,cfg.get("account","Muse"),
+                    cfg.get("participation_groups"))
         try:
-            result = validate(st,roles[chat],fp,now,active)
+            # This function only runs with the exclusive UI lock. A different
+            # claim can only outlive its worker here, never a concurrent click.
+            result = validate(st,roles[chat],fp,now,active,before_lock=not active)
+            if not active and st.get("sending"):
+                old = st.pop("sending")
+                st["echoes"] = (st.get("echoes", []) + [dict(ts=now,content=old["content"])])[-4:]
+                log("delivery.jsonl",chat=chat,event_id=old["id"],action="orphaned_claim")
         except Rejected as exc:
             result = exc
     if isinstance(result,Rejected):
@@ -109,7 +119,7 @@ def deliver(chat, payload, fp=None, kind="send", transport=None):
         with transaction() as (states,cfg,roles):
             if chat not in roles:
                 raise Rejected("not_allowed")
-            event_id = validate(states.get(chat,{}),roles[chat],fp,time.time())
+            event_id = validate(states.get(chat,{}),roles[chat],fp,time.time(),before_lock=True)
         with ui_lock(4):
             # The caller may have waited for another worker's desktop access.
             check_row(chat,event_id)

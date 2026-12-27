@@ -22,7 +22,7 @@ class MemorySyncTests(unittest.TestCase):
         self.vm = self.home / "vm/wuyu-desktop"
         service = self.vm / "service"
         (service / "state").mkdir(parents=True)  # created by the real poll_loop before emit()
-        for name in ("persona.py", "dispatch.py", "group_trigger.py"):
+        for name in ("persona.py", "dispatch.py", "group_trigger.py", "topic.py", "chat_memory.py"):
             shutil.copyfile(Path(__file__).with_name(name), service / name)
         self.profile = self.vm / "WECHAT_PERSONA.md"
         self.profile.write_text("微信设定摘要：接梗。\n原文 $(false) ' 中文。", encoding="utf8")
@@ -163,6 +163,37 @@ class MemorySyncTests(unittest.TestCase):
             with self.assertRaises((ValueError,KeyError)):
                 memory.install(self.home, data, "none")
         self.assertEqual(memory.verified(self.home), "none")
+
+    def test_native_editor_fixed_pointer_can_follow_revisions(self):
+        entry = subprocess.check_output(
+            [sys.executable, "-B", memory.__file__, "--index-template"], env=self.env)
+        original = self.index.read_bytes() + entry
+        self.index.write_bytes(original)
+        self.index.chmod(0o400)
+        stat = self.index.stat()
+        self.hook("--sync-only")
+        for new in ["第一版", "新的微信设定"]:
+            self.profile.write_text(new)
+            self.hook()
+            self.hook()
+            self.assertFalse(self.cli("--status")["pending"])
+            self.assertIn(new, self.topic.read_text())
+            self.assertEqual(self.index.read_bytes(),original)
+            self.assertEqual(self.index.stat().st_ino,stat.st_ino)
+            self.assertEqual(memory.verified(self.home), memory.revision(new))
+        self.index.chmod(0o600)
+        self.index.write_bytes(original.replace(b"wuyu.md",b"wrong.md"))
+        self.assertEqual(memory.verified(self.home),"none")
+
+    def test_runtime_can_execute_temporary_copy(self):
+        tools = self.home/"hooks/scripts"
+        tools.mkdir(parents=True)
+        shutil.copyfile(memory.__file__, tools/"muse_persona.py")
+        script = self.home/"temporary-copy"
+        shutil.copyfile(EXAMPLES/"wuyu-desktop-watch.sh", script)
+        subprocess.run(["bash",str(script),"--sync-only"], env=self.env, check=True,
+                       timeout=10, capture_output=True)
+        self.assertFalse(self.cli("--status")["pending"])
 
 
 if __name__ == "__main__":

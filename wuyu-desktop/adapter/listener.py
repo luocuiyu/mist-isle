@@ -85,6 +85,7 @@ class ChatState:
     preview: str = ""
     unread: int = 0
     tagged: bool = False  # 有人@我
+    clock_label: str = ""
 
 
 @dataclass
@@ -101,11 +102,17 @@ class Snapshot:
             title = row[0].strip()
             if allowlist is not None and title not in allowlist:
                 continue  # 名单外的会话不解析、不保留预览（隐私）
-            text, count, tagged = parse_preview(row[1:])
             if title in snap.chats:
                 snap.chats[title].preview = None  # 重名：标记不可靠，不参与 diff
-            else:
-                snap.chats[title] = ChatState(text, count, tagged)
+                continue
+            try:
+                text, count, tagged = parse_preview(row[1:])
+                label = row[2].strip() if len(row) > 2 else ""
+                if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", label):
+                    label = ""
+                snap.chats[title] = ChatState(text, count, tagged, label)
+            except (ValueError, TypeError, AttributeError):
+                snap.chats[title] = ChatState(preview=None)
         return snap
 
 
@@ -225,13 +232,22 @@ def conversations(allowlist=None):
         size = _entries.get_child_count()
         if size <= 0:
             raise RuntimeError("会话列表为空")
+        skipped = 0
         for i in range(min(100,size)):
-            item = _entries.get_child_at_index(i)
-            item.clear_cache()
-            value = item.get_name()
-            if allowlist is None or value.partition("\n")[0].strip() in allowlist:
-                rows.append(value.splitlines())
-        return "ok", Snapshot.from_rows(rows,allowlist), ""
+            for attempt in range(2):
+                try:
+                    item = _entries.get_child_at_index(i)
+                    item.clear_cache()
+                    value = item.get_name()
+                    if allowlist is None or value.partition("\n")[0].strip() in allowlist:
+                        rows.append(value.splitlines())
+                    break
+                except Exception:
+                    if attempt:
+                        skipped += 1
+        if skipped == min(100,size):
+            raise RuntimeError("会话列表无法读取")
+        return "ok", Snapshot.from_rows(rows,allowlist), "partial" if skipped else ""
     except Exception as exc:
         _entries = None
         return "unavailable", None, type(exc).__name__

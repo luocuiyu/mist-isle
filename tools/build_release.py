@@ -16,7 +16,8 @@ DEB = "kernel/wuyu-wxcal_0.5.17_all.deb"
 REQUIRED = {"README.md", "WECHAT_PERSONA.md", "HOOK.md", "OPERATIONS.md",
             "config.example.json", "deploy.py", "service/poll_loop.py",
             "examples/wuyu-desktop-watch.sh", "examples/reply.py", "examples/install_host.py",
-            "examples/muse_persona.py", "adapter/listener.py", DEB}
+            "examples/muse_persona.py", "adapter/listener.py", "adapter/send_voice.py",
+            "examples/voice.py", "service/voice_rpc.py", "service/poll.py", DEB}
 # Unexpected files fail the build rather than silently including state or credentials.
 ALLOWED = re.compile(r"(?:adapter|service|examples)/[A-Za-z0-9_-]+\.py"
                      r"|examples/[A-Za-z0-9_-]+\.example\.json"

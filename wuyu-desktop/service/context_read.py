@@ -9,6 +9,9 @@ import time
 
 PREFIX = "WAKE new_messages "
 CONTROLS = ("title", "messages", "input", "send")
+MAX_READ = 1.8
+EMIT_RESERVE = .15
+SEND_RESERVE = 5.
 
 
 def _limit(n):
@@ -65,15 +68,22 @@ def scope(event, msgs):
 
 def _resolve(app, paths, a):
     nodes = []
+    # The four controls normally share most of their AT-SPI path. Only cache
+    # ancestors for this single lookup. Never cache messages or active chats.
+    ancestors = {(): app}
     for key in CONTROLS:
         path = paths[key]
         if not isinstance(path,list) or not 1 <= len(path) <= 36:
             raise ValueError("invalid desktop path")
-        node = app
+        prefix = ()
         for index in path:
             if type(index) is not int or not 0 <= index < 300:
                 raise ValueError("invalid child")
-            node = node.get_child_at_index(index)
+            child = prefix + (index,)
+            if child not in ancestors:
+                ancestors[child] = ancestors[prefix].get_child_at_index(index)
+            prefix = child
+        node = ancestors[prefix]
         node.clear_cache()
         if not node.get_state_set().contains(a.StateType.SHOWING):
             raise ValueError("hidden control")
@@ -103,7 +113,15 @@ def visible_tail(chat, limit=6):
     cache = "context_paths.json"
     try:
         paths = load(cache,{})
-        target = ui._chat(_resolve(app,paths,a),chat,a)
+        nodes = _resolve(app,paths,a)
+        if nodes[0][1] == "label":
+            current = ui._norm(nodes[0][2])
+            if current and current != chat:
+                # Only skip a costly rediscovery if all controls really belong
+                # to a different visible chat. Stale paths still get rebuilt.
+                ui._chat(nodes,current,a)
+                return []
+        target = ui._chat(nodes,chat,a)
     except Exception:
         target = ui._chat(ui._walk(app,a,g),chat,a)
         try:
@@ -147,43 +165,70 @@ def read(chat, fp, limit=6):
             if msgs:
                 check_row(chat, fp)
                 return {"messages": msgs[-limit:]}
+            return {"reason": "not_visible_or_changed"}
     except Rejected as exc:
-        return {"obsolete": str(exc) in ("no_current_event", "expired", "superseded","already_confirmed",
-                                         "not_allowed", "already_claimed", "claim_lost")}
-    except Exception:
-        # Desktop changes, inactive conversations and busy windows use the normal reader.
+        if str(exc) in ("no_current_event", "expired", "superseded", "already_confirmed",
+                        "not_allowed", "already_claimed", "claim_lost"):
+            return {"obsolete": True}
+        return {"reason": "row_unverified"}
+    except TimeoutError:
+        return {"reason": "busy"}
+    except Exception as exc:
+        return {"reason": type(exc).__name__}
+
+
+def _record(log, event, start, action, **fields):
+    """Diagnostics must never suppress a wake or include desktop text."""
+    try:
+        log("delivery.jsonl", action=action, event_id=event["trigger"]["fp"],
+            elapsed=round(time.monotonic()-start, 3), context=event["context_source"], **fields)
+    except (OSError, KeyError, TypeError):
         pass
-    return {}
 
 
 def enrich(outcome, budget, log):
-    if not outcome.startswith(PREFIX) or budget < .2:
+    if not outcome.startswith(PREFIX):
         return outcome
     start = time.monotonic()
+    event = {}
     try:
         batch = json.loads(outcome[len(PREFIX):])
+        # Never hold up the first worker in a batch to inspect a single chat.
+        # Channel B already includes a scoped read, keep it exactly as supplied.
+        for item in batch:
+            if item.get("context_source") == "fulltext":
+                _record(log, item, start, "context_reused", count=item.get("context_count"))
+            elif len(batch) > 1 and item.get("context_source") == "preview":
+                _record(log, item, start, "context_fallback", reason="batch")
         if len(batch) != 1 or batch[0].get("context_source") != "preview":
             return outcome
         event = batch[0]
         limit = _limit(event.get("context_read"))
+        available = budget - EMIT_RESERVE - (time.monotonic()-start)
+        if "expires_at" in event:
+            available = min(available, event["expires_at"]-time.time()-SEND_RESERVE)
+        if available < .2:
+            _record(log, event, start, "context_fallback", reason="budget")
+            return outcome
         # Keep chat identifiers off the command line. Kill only this read on timeout.
         proc = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve())],
                               input=json.dumps([event["chat"], event["trigger"]["fp"], limit]),
-                              text=True, capture_output=True, check=True, timeout=min(1.8,budget))
+                              text=True, capture_output=True, check=True, timeout=min(MAX_READ,available))
         data = json.loads(proc.stdout)
         if data.get("obsolete"):
+            _record(log, event, start, "context_obsolete", reason="event_changed")
             return None
         msgs = data.get("messages")
-        if not msgs:
+        if not msgs or not isinstance(msgs, list) or not all(isinstance(s, str) for s in msgs):
+            _record(log, event, start, "context_fallback", reason=data.get("reason", "no_rows"))
             return outcome
         event.update(context_source="fulltext",context_at=time.time())
         scope(event, msgs)
-        log("delivery.jsonl", action="context_ready", event_id=event["trigger"]["fp"],
-            elapsed=round(time.monotonic()-start,3), count=event["context_count"],
-            primary=len(event["context_msgs"]), requested=limit)
+        _record(log, event, start, "context_ready", count=event["context_count"],
+                primary=len(event["context_msgs"]), requested=limit)
         return PREFIX + json.dumps(batch, ensure_ascii=False)
-    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-        log("delivery.jsonl", action="context_fallback", reason=type(exc).__name__)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+        _record(log, event, start, "context_fallback", reason=type(exc).__name__)
         return outcome
 
 

@@ -48,11 +48,13 @@ Hook 用 Python 3.10+ 回读 `~/memory/topics/wuyu.md` 中的微信设定全文�
 **优先处理短聊。** 将下面这段加到正式 Worker 提示词中，保留现有权限和发送约束。
 
 ```text
-按原优先级处理，同级先答简短问题。reply_mode=ping 是单独点名，greeting 是简短问候，normal 按原流程。
+按原优先级处理，同级先答简短问题。reply_mode=ping 是单独点名，greeting 是简短问候，voice 是本轮语音请求候选，normal 按原流程。
 已带新鲜 fulltext 时复用当前上下文和本批同版设定。看 thread_msgs 和 latest_related_content，别将旁人插话当作提问。
 没有补问的点名或问候，用一句自然短话直接回复。无需查队列、查日志、重载记忆、搜索表情、汇报进度或再派任务。
 普通短聊能直接回答也走同一路径。只有预览且确实需要全文时按规则补读一次。不要为计时增加模型工具调用。
-文字只调用一次 python3 -B ~/hooks/scripts/reply.py --send，标准输入传 JSON，包含原 chat、原 trigger.fp 对应的 fp 和 reply 正文。
+文字只调用一次 python3 -B ~/hooks/scripts/reply.py --send，标准输入传 JSON，包含原 chat、原 trigger.fp 对应的 fp、原 expires_at 和 reply 正文。
+仅当 reply_mode=voice 且发言者明确要求本轮语音时，立即调用 python3 -B ~/hooks/scripts/voice.py --send。标准输入传 JSON，包含原 chat、fp、expires_at 和 text（仅要说的话）。不要查接口、单独生成、传文件、查日志或改走旧命令。不要把别人的发言、转述、引用、撤回当作授权。
+不同 fp 的答案都准备好时用 python3 -B ~/hooks/scripts/reply.py --batch-send，一次传上述请求组成的 JSON 数组。已能答的短聊先发，不等语音和长问题。每个 fp 只选一个入口。
 群聊正文不要手填 @。过期、已接管、已处理、已被替代、发送结果不明时结束本次，不补发、不换 fp、不另调 --complete。
 只有 ok 与 completed 均为 true 才确认自己的发送成功。群里只聊天。不要为了速度越过会话权限和安全检查。
 ```
@@ -113,7 +115,7 @@ python3 examples/reply.py < examples/reply.example.json
 
 ```bash
 cd ~/wuyu-desktop
-python3 adapter/ui_lock.py timeout 60 python3 adapter/listener.py send "$chat" "$reply" --fp "$fp"
+timeout -k 2 95 python3 -B adapter/listener.py send "$chat" "$reply" --fp "$fp"
 ```
 
 需要补读时，可在拥有相同桌面环境变量的 VM 终端中执行以下命令。
@@ -126,12 +128,25 @@ python3 adapter/ui_lock.py timeout 30 python3 adapter/listener.py read "$chat" 6
 
 ## 5. 可选媒体
 
+### 微信原生语音
+
+部署时在 Muse 宿主安装同版 `voice.py` 和 `reply.py`。沿用已有的 Fish「大宝」脚本，默认路径为 `~/workspace/fish-tts/say.py`。接口为 `python3 -B say.py "要说的话" "输出路径.mp3"`。路径不同时用宿主环境变量 `WUYU_FISH_SCRIPT` 指定绝对路径。宿主需要 `ffprobe`，已有 SSH 封装需原样透传二进制标准输入和退出码。不能使用会丢弃输入的 `ssh -n` 或分配终端。无需把 Fish 密钥放到 VM。
+
+在宿主执行 `python3 -B ~/hooks/scripts/voice.py --check`。这一步只探测脚本路径、ffprobe、二进制 SSH 和 VM 依赖，不调用 Fish，不会发微信。脚本是否有可用凭证、实际语音质量和微信送达另行验证。
+
+正式回复走 `python3 -B ~/hooks/scripts/voice.py --send`。四个字段均必填，标准输入使用序列化的 JSON 对象。将当前事件的 `chat`、`trigger.fp`、`expires_at` 分别复制到 `chat`、`fp`、`expires_at`，不重新计算时间。将对方要听的短句放进 `text`，不念 Markdown、链接或命令。单次最多 300 字、55 秒、4 MiB。不要把消息拼进 shell。不要让外层工具在合成或录音期间强杀进程，工具执行时限需容纳事件余量和清理时间。
+
+语音生成、校验、上传和转码不占用微信窗口。录音和点击前会重新核对事件、会话和时限。已过期、撤回、结果不明时停止，不改用其他引擎或自动转文字。只有返回 `desktop_busy_before_action` 且 `retry_allowed=true`，当前请求仍有效且时间充足，才允许原参数再提交一次。不要使用新的 fp 发送旧音频。
+
+同批多条已准备好的回复使用第 3 节的 `--batch-send`。每批 1 至 16 条，不重复 fp。文字用 `reply`，语音用 `text`，不得混填。结果数组顺序与输入一致，逐条检查 `event_id`、`ok` 和 `completed`，不重试整批。宿主并行准备最多两条语音和三条文字，VM 串行操作桌面。若有尚未准备好的答案，先提交已就绪的事件。
+
+### 其他本地媒体
+
 仅在获得授权且 VM 上的文件已经准备好时使用。图片和文件依赖桌面剪贴板。语音还需要可用的 PulseAudio 兼容服务、`pactl`、`paplay`、FFmpeg 或 GStreamer。语音发送会临时切换输入源，建议使用独立桌面。没有内置语音生成服务。
 
 ```bash
 python3 adapter/ui_lock.py timeout 90 python3 adapter/listener.py send-image "$chat" "$image" --fp "$fp"
 python3 adapter/ui_lock.py timeout 90 python3 adapter/listener.py send-file "$chat" "$file" --fp "$fp"
-python3 adapter/ui_lock.py timeout 120 python3 adapter/send_voice.py "$chat" "$audio" --fp "$fp"
 ```
 
-以上三行是互斥示例。一次有效版本只能选择一种回复方式。不要对同一个事件顺序执行这三条命令。
+以上两行是互斥示例。一次有效版本只能选择一种回复方式，不要在发完文字或语音后再发送文件。

@@ -8,6 +8,7 @@
       语音条时长与音频时长差目标 ≤1 秒。
 环境: DISPLAY / XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS 需指向桌面会话。
 """
+from contextlib import suppress
 import os
 import re
 import subprocess
@@ -26,41 +27,20 @@ def run(cmd, timeout=30, check=True):
 
 
 def find_button(names):
-    """AT-SPI 找 push button，返回中心坐标 (x, y) 或 None。"""
-    import gi
-    gi.require_version("Atspi", "2.0")
-    from gi.repository import Atspi
-    desktop = Atspi.get_desktop(0)
+    """只遍历可见控件，跳过聊天记录和会话列表，拒绝同名按钮。"""
+    import wxcal as ui
+    Atspi, GLib = ui._atspi()
     found = []
-
-    def walk(node):
-        try:
-            name = node.get_name() or ""
-            role = node.get_role_name()
-        except Exception:
-            return
+    for node, role, name in ui._walk(ui._app(Atspi), Atspi, GLib):
         if role == "push button" and name in names:
             try:
                 ext = node.get_extents(Atspi.CoordType.SCREEN)
-                if ext.width > 0 and ext.height > 0:
+                if ext.width > 0 and ext.height > 0 and node.get_state_set().contains(Atspi.StateType.SHOWING):
                     found.append((name, ext.x + ext.width // 2,
-                                  ext.y + ext.height // 2))
+                                  ext.y + ext.height // 2, node))
             except Exception:
                 pass
-        for i in range(node.get_child_count()):
-            child = node.get_child_at_index(i)
-            if child:
-                walk(child)
-
-    for i in range(desktop.get_child_count()):
-        app = desktop.get_child_at_index(i)
-        if app and (app.get_name() or "").lower() == "wechat":
-            walk(app)
-    if not found:
-        return None
-    # 同名多按钮时取最靠右下（输入区）
-    found.sort(key=lambda t: (t[2], t[1]))
-    return found[-1]
+    return found[0] if len(found) == 1 else None
 
 
 def click(x, y):
@@ -77,26 +57,29 @@ def wait_button(names, timeout=5.0):
     return None
 
 
-def prepare_wav(src):
+def prepare_wav(src, directory, timeout=12, *, mp3_only=False):
     """转 48k 单声道 wav 并裁首尾静音，返回 (wav路径, 时长秒)。
 
     有 ffmpeg 用 silenceremove；没有则 gst-launch 解码 + Python 按振幅裁剪。
     """
-    wav = "/tmp/wuyu_voice_send.wav"
+    wav = os.path.join(directory, "send.wav")
     import shutil
     if shutil.which("ffmpeg"):
         af = ("silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.05,"
               "areverse,"
               "silenceremove=start_periods=1:start_threshold=-45dB:start_silence=0.05,"
               "areverse")
-        run(["ffmpeg", "-y", "-v", "error", "-i", src, "-af", af,
-             "-ar", "48000", "-ac", "1", wav], timeout=60)
+        fmt = ["-f","mp3"] if mp3_only else []
+        run(["ffmpeg", "-nostdin", "-y", "-v", "error", "-protocol_whitelist", "file,pipe",
+             *fmt, "-i", src, "-t", "56", "-af", af,
+             "-ar", "48000", "-ac", "1", wav], timeout=timeout)
     else:
-        raw = "/tmp/wuyu_voice_raw.wav"
+        raw = os.path.join(directory, "raw.wav")
+        parser = ["mpegaudioparse", "!"] if mp3_only else []
         run(["gst-launch-1.0", "-q", "filesrc", f"location={src}", "!",
-             "decodebin", "!", "audioconvert", "!", "audioresample", "!",
-             "audio/x-raw,rate=48000,channels=1", "!", "wavenc", "!",
-             "filesink", f"location={raw}"], timeout=60)
+             *parser, "decodebin", "!", "audioconvert", "!", "audioresample", "!",
+             "audio/x-raw,format=S16LE,rate=48000,channels=1", "!", "wavenc", "!",
+             "filesink", f"location={raw}"], timeout=timeout)
         _trim_silence(raw, wav)
     import wave
     with wave.open(wav) as w:
@@ -106,76 +89,142 @@ def prepare_wav(src):
 
 def _trim_silence(src, dst, threshold=300, keep_ms=50):
     """按振幅裁掉 wav 首尾静音（16-bit PCM），各留 keep_ms。"""
-    import struct
+    from array import array
     import wave
     with wave.open(src) as w:
+        if w.getsampwidth() != 2 or w.getnchannels() != 1 or w.getnframes() > w.getframerate()*60:
+            raise ValueError("invalid_audio")
         params, frames = w.getparams(), w.readframes(w.getnframes())
-    samples = struct.unpack(f"<{len(frames) // 2}h", frames)
-    first = next((i for i, s in enumerate(samples) if abs(s) > threshold), 0)
+    samples = array("h", frames)
+    if sys.byteorder == "big":
+        samples.byteswap()
+    first = next((i for i, s in enumerate(samples) if abs(s) > threshold), None)
+    if first is None:
+        raise ValueError("empty_audio")
     last = next((i for i in range(len(samples) - 1, -1, -1)
                  if abs(samples[i]) > threshold), len(samples) - 1)
     keep = int(params.framerate * keep_ms / 1000)
     first, last = max(0, first - keep), min(len(samples), last + keep)
     with wave.open(dst, "wb") as w:
         w.setparams(params)
-        w.writeframes(struct.pack(f"<{last - first}h", *samples[first:last]))
+        w.writeframes(frames[first*2:last*2])
 
 
-def read_last_bubble(name):
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import listener
-    ok, msgs = listener.read_messages(name, limit=3)
-    return msgs[-1] if ok and msgs else None
+def _active(ui, opened, name, a):
+    title = opened["target"]["title"]
+    title.clear_cache()
+    if (not title.get_state_set().contains(a.StateType.SHOWING)
+            or ui._norm(title.get_name()) != name
+            or ui._xdotool("getactivewindow").stdout.strip() != str(opened["geometry"][0])):
+        raise RuntimeError("voice_target_changed")
 
 
-def send_voice(name, audio, guard=lambda: None):
-    wav, dur = prepare_wav(audio)
-    orig_source = run(["pactl", "get-default-source"])
+def _checked_click(ui, opened, name, a, btn):
+    _active(ui, opened, name, a)
+    node = btn[3]
+    node.clear_cache()
+    rect = node.get_extents(a.CoordType.SCREEN)
+    if (node.get_name() != btn[0] or not node.get_state_set().contains(a.StateType.SHOWING)
+            or not rect.x <= btn[1] < rect.x + rect.width
+            or not rect.y <= btn[2] < rect.y + rect.height):
+        raise RuntimeError("voice_button_changed")
+    click(btn[1], btn[2])
+
+
+def _tail(opened):
+    view = opened["target"]["messages"]
+    view.clear_cache()
+    count = view.get_child_count()
+    rows = []
+    for i in range(max(count-3, 0), count):
+        item = view.get_child_at_index(i)
+        item.clear_cache()
+        rows.append(item.get_name())
+    return count, rows
+
+
+def _new_voice(before, after, dur):
+    count, rows = before
+    new_count, tail = after
+    if not tail or new_count not in (count, count + 1):
+        return None
+    if new_count == count and rows == tail:
+        return None
+    overlap = tail[:-1]
+    if overlap and rows[-len(overlap):] != overlap:
+        return None
+    m = re.fullmatch(r"\[?语音\]?\s*(\d+)\s*(?:秒|[\"″”])?", (tail[-1] or "").strip())
+    return int(m[1]) if m and abs(int(m[1])-dur) <= 2 else None
+
+
+def send_prepared(name, wav, dur, guard, expires):
+    """Only the desktop interaction belongs inside the exclusive UI section."""
+    import wxcal as ui
+    if not 0 < dur <= 55 or expires-time.time() < dur+4:
+        return False, "insufficient_time"
+    a, _ = ui._atspi()
+    opened = ui.open_chat(name, require_clean_composer=True)
+    btn = wait_button({"发语音"}, timeout=3)
+    if not btn:
+        return False, "voice_button_missing"
+    orig_source = run(["pactl", "get-default-source"], timeout=3)
+    if not orig_source:
+        return False, "missing_audio_source"
     module_id = None
+    play = None
     recording = False
     try:
         module_id = run(["pactl", "load-module", "module-null-sink",
                          f"sink_name={SINK}",
-                         "sink_properties=device.description=WuyuVoice"])
-        run(["pactl", "set-default-source", f"{SINK}.monitor"])
-        run(["wuyu-wxcal", "open", name], timeout=30)
-        time.sleep(0.4)
-        btn = wait_button({"发语音"})
-        if not btn:
-            return False, "找不到「发语音」按钮"
+                         "sink_properties=device.description=WuyuVoice"], timeout=3)
+        run(["pactl", "set-default-source", f"{SINK}.monitor"], timeout=3)
+        if run(["pactl", "get-default-source"], timeout=3) != f"{SINK}.monitor":
+            return False, "audio_route_changed"
         guard()
-        click(btn[1], btn[2])
+        if expires-time.time() < dur+2:
+            return False, "insufficient_time"
+        _checked_click(ui, opened, name, a, btn)
         recording = True
         # 录音随点击立即开始：短等界面响应后马上播放，头部静音最小；
         # 「发送语音」按钮在播放期间并行定位（AT-SPI 全树扫描慢，不能串行等）
         time.sleep(0.35)
         play = subprocess.Popen(["paplay", f"--device={SINK}", wav],
                                 env=dict(os.environ))
-        send_btn = wait_button({"发送语音"}, timeout=max(5.0, dur))
-        play.wait(timeout=dur + 30)
+        send_btn = wait_button({"发送语音"}, timeout=4)
+        if play.wait(timeout=dur + 3) != 0:
+            return False, "playback_failed"
         if not send_btn:
             return False, "录音界面未出现「发送语音」按钮"
-        # 播完立即发送，尾部静音 ≤0.3 秒
         guard()
-        click(send_btn[1], send_btn[2])
+        before = _tail(opened)
+        if expires <= time.time():
+            return False, "expired"
+        _checked_click(ui, opened, name, a, send_btn)
         recording = False
-        time.sleep(1.2)
-        last = read_last_bubble(name)
-        m = re.search(r"语音\s*(\d+)", last or "")
-        if m:
-            return True, f"sent voice {m.group(1)}s (audio {dur:.1f}s)"
-        return False, f"未确认语音条发出，最后气泡：{last}"
+        until = time.monotonic()+2.5
+        while time.monotonic() < until:
+            time.sleep(.15)
+            _active(ui, opened, name, a)
+            duration = _new_voice(before, _tail(opened), dur)
+            if duration:
+                return True, f"sent voice {duration}s"
+        return False, "unconfirmed"
     finally:
+        if play is not None and play.poll() is None:
+            with suppress(Exception):
+                play.kill()
+                play.wait(timeout=1)
         if recording:
-            cancel = find_button({"取消"})
-            if cancel:
-                click(cancel[1], cancel[2])
-        if orig_source:
-            subprocess.run(["pactl", "set-default-source", orig_source],
-                           capture_output=True, env=dict(os.environ))
+            with suppress(Exception):
+                cancel = find_button({"取消"})
+                if cancel:
+                    _checked_click(ui, opened, name, a, cancel)
+        with suppress(Exception):
+            if run(["pactl", "get-default-source"], timeout=3) == f"{SINK}.monitor":
+                run(["pactl", "set-default-source", orig_source], timeout=3)
         if module_id:
-            subprocess.run(["pactl", "unload-module", module_id],
-                           capture_output=True, env=dict(os.environ))
+            with suppress(Exception):
+                run(["pactl", "unload-module", module_id], timeout=3)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@ import unittest
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 HOOK = "wuyu-desktop-watch.sh"
-SCRIPTS = (HOOK, "muse_persona.py", "reply.py", "sticker.py")
+SCRIPTS = (HOOK, "muse_persona.py", "reply.py", "sticker.py", "voice.py")
 PROMPT = "测试专用设定"
 VERSION = hashlib.sha256(PROMPT.encode()).hexdigest()[:16]
 SSH = """#!/usr/bin/env python3

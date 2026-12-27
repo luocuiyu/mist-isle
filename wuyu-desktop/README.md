@@ -187,5 +187,5 @@ python3 -B ~/hooks/scripts/sticker.py send '测试' "$choice" --fp "$fp"
 
 1. 记录原 Hook 配置和启用状态，私下备份平台提示词、两端设置及记忆。等待队列排空后暂停旧 Hook，等当前轮询退出。不要让两个版本同时操作桌面。
 2. 按第 1 至 4 步操作。安装器检测到桌面忙或待回复项会拒绝写入。上版没有清单，安装器会对照 `kernel-2026.12.27.1` 的文件摘要识别冲突。更新时只改清单中有差异的程序和文档，先在同级私有目录备份，写入失败会尝试还原。
-3. 在 Muse 宿主同版临时包中运行 `python3 -B examples/install_host.py --check`，核对后运行 `python3 -B examples/install_host.py --apply`。它安装四个脚本，调用 `--sync-only` 验证设定，失败时还原脚本。按 [Hook 接入指南](HOOK.md) 更新平台里的实际脚本、提示词和回复工具。校验通过后恢复原启用状态，只留一条 Hook。
+3. 在 Muse 宿主同版临时包中运行 `python3 -B examples/install_host.py --check`，核对后运行 `python3 -B examples/install_host.py --apply`。它安装五个脚本，调用 `--sync-only` 验证设定，失败时还原脚本。按 [Hook 接入指南](HOOK.md) 更新平台里的实际脚本、提示词和回复工具。已配置 Fish 的宿主还应执行 `python3 -B ~/hooks/scripts/voice.py --check`，检查[原生语音路径](HOOK.md#微信原生语音)。校验通过后恢复原启用状态，只留一条 Hook。
 4. 停止时禁用宿主 Hook，等待当前轮询结束。需要回退时，先确认当前没有发送任务。在 VM 的 `backup` 路径中核对 `ADDED.json`，将其中列出的新程序移到私有隔离目录，再按相对路径还原备份中的其余文件，包括旧版清单（如有）。不要覆盖现有 `service/state/`、名单或聊天记忆。宿主从自己的 `backup` 恢复原脚本和 `.wuyu-host.json`（旧版没有时移出新回执），恢复平台配置，按旧版规则重新核对微信专题。手动核对已发消息，确认没有重发风险后才恢复原启用状态。

@@ -37,10 +37,14 @@ if [[ ${1:-} == --sync-only ]]; then
   exit 0
 fi
 
-# Piggyback memory verification on the existing SSH connection. A failed sync
-# must not prevent polling. Only the first management line can reach the writer.
-if ! out="$(vm "($sync_cmd $known) || echo 'memory sync unavailable' >&2; "'
-  cd "$HOME/wuyu-desktop" && timeout 52 python3 -B service/poll_loop.py')"; then
+# One SSH call and one Python startup on current VMs. Older pollers do not
+# recognize --sync-known and still need the standalone sync before polling.
+if ! out="$(vm "cd \"\$HOME/wuyu-desktop\" || exit 1
+  if grep -q -- '--sync-known' service/poll_loop.py; then
+    exec timeout 52 python3 -B service/poll_loop.py --sync-known $known
+  fi
+  python3 -B service/persona.py --sync $known || echo 'memory sync unavailable' >&2
+  exec timeout 52 python3 -B service/poll_loop.py")"; then
   echo "Could not complete the VM poll" >&2
   silent "ssh_error" '{}'
   exit 0

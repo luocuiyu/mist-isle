@@ -52,12 +52,18 @@ python3 -B service/chat_memory.py forget --chat '测试' --role group --note '�
 
 | 位置 | 记录 | 对应阶段 |
 | --- | --- | --- |
-| VM 的 `service/state/delivery.jsonl` | `context_ready`、`wake_emitted` | 补读完成、正式轮询输出 WAKE。只带预览时可能没有补读记录 |
+| VM 的 `service/state/delivery.jsonl` | `context_ready`、`context_reused`、`context_fallback`、`wake_emitted` | 读到全文、复用全文、回退到预览、正式输出 WAKE。看同一事件的 `elapsed`、`reason` 和 `context_elapsed` |
 | Muse 的 `~/.wuyu/host_timing.jsonl` | `wake`、可选的 `worker_started` | 准备调用平台 wake、实际启动回调。没有回调就无法拆出排队耗时 |
-| 同上 | `send_start`、`ssh_return` | 回复工具准备发送、SSH 返回。只覆盖通过新版 reply.py 发送的文字。退出码不能证明收件端已读 |
+| 同上 | `voice_start`、`tts_start`、`tts_ready` 或 `tts_cache_hit`、`voice_end` | 语音工具启动、合成开始、音频校验通过或复用、最终结果 |
+| 同上 | `send_start`、`ssh_return` | 文字或语音开始发送、SSH 返回。此段包含传输和 VM 处理，退出码不能证明收件端已读 |
+| VM 的 `delivery.jsonl` | `voice_received`、`voice_prepared`、`voice_result` | MP3 接收校验、裁剪和转码、最终结果。只对照同一 fp 的记录 |
 | VM 的 `delivery.jsonl` | `waiting_for_send`、`send_request`、`sending`、`confirmed` | 等待过久、请求进入发送模块、已取得发送权、客户端确认。source 区分 worker 和 local_ping |
 
 宿主日志只记事件编号、时间和执行状态，不记正文。两台机器时钟有偏差时分别在各自日志内计算时差。缺记录时如实说明，不能把 `wake` 到 `send_start` 的整个间隔视为模型推理。未更新宿主脚本时 VM 的计时仍可用。
+
+VM 的 `timing.jsonl` 每轮记录 `handoff_gap`（前一轮退出到本轮开始）和 `scan_gap`（跨轮两次扫描开始的间隔）。首轮、重启或缺少记录时为空。一次 49 秒的空闲轮询中会反复扫描，发现事件立即退出。看 `wake_emitted.scan_to_wake` 分析最后一次扫描到唤醒的耗时，计算首次发现到唤醒需要再对齐预览记录。`waiting_for_send` 是分发超过 20 秒还没开始发送的提醒，不能据此判断全文读取耗时。
+
+语音排查先看 `python3 -B ~/hooks/scripts/voice.py --check` 的四项结果，再按上表找缺失的阶段。合成预算最多 50 秒，发送前至少保留音频时长加 8 秒。临时缓存只给尚未操作桌面且明确允许重试的事件使用，绑定会话、原 fp、内容和截止时间。120 秒后不再复用，下次调用时清理。超时、连接中断或回执不匹配时不要补发。诊断时不要分享聊天原文、音频或密钥。
 
 ## 状态和耗时
 

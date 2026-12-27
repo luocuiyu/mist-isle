@@ -167,7 +167,8 @@ def can_fallback(chat, fp, reason):
         return False
 
 
-def deliver(chat, payload, fp=None, kind="send", transport=None, extra=(), *, quick=False):
+def deliver(chat, payload, fp=None, kind="send", transport=None, extra=(), *, quick=False,
+            voice_seconds=None):
     sticker = kind == "send-sticker"
     marker = {"send-image":"[图片]", "send-file":"[文件]", "voice":"[语音]",
               "send-sticker":STICKER_PREVIEWS[0]}.get(kind,payload)
@@ -176,16 +177,17 @@ def deliver(chat, payload, fp=None, kind="send", transport=None, extra=(), *, qu
     delivered = 0
     target = None
     received = time.time()
+    waiting_for_ui = False
     try:
         if not payload or not payload.strip():
             raise Rejected("empty_payload")
-        if sticker and not fp:
+        if (sticker or kind == "voice") and not fp:
             raise Rejected("fp_required")
         with transaction() as (states,cfg,roles):
             if chat not in roles:
                 raise Rejected("not_allowed")
             st = states.get(chat,{})
-            if fp:
+            if fp and (kind != "voice" or voice_seconds is not None):
                 log("delivery.jsonl",chat=chat,event_id=fp,action="send_request",
                     source="local_ping" if quick else "worker",received_at=received)
             if quick:
@@ -199,13 +201,42 @@ def deliver(chat, payload, fp=None, kind="send", transport=None, extra=(), *, qu
             else:
                 event_id = validate(st,roles[chat],fp,time.time(),before_lock=True)
             p = turns.find(st,event_id)
+            remaining = deadline(p) - time.time()
+            reserve = 0
+            if kind == "voice" and not dispatch.voice_requested(p):
+                raise Rejected("voice_not_requested")
+            if voice_seconds is not None:
+                if kind != "voice" or not 0 < voice_seconds <= 55 or transport is None:
+                    raise Rejected("invalid_duration")
+                reserve = voice_seconds + 5
+                if remaining <= reserve:
+                    raise Rejected("insufficient_time")
             if kind=="send" and roles[chat]=="group" and p.get("channel")=="A" and turns.known(p.get("sender")):
                 target = p["sender"]
                 parts = group_reply.split_reply(target,payload,extra)
                 marker = "@"+target+" "+parts[0]
             elif extra:
                 raise Rejected("batch_requires_known_group_sender")
-        with ui_lock(.15 if quick else 8):
+        if kind == "voice" and voice_seconds is None:
+            # Compatibility with the legacy local-file command. Decode outside
+            # the state lock and pass the same event through the guarded path.
+            import tempfile
+            import send_voice
+            if remaining <= 6:
+                raise Rejected("insufficient_time")
+            with tempfile.TemporaryDirectory(prefix="wuyu-local-voice-") as tmp:
+                wav, seconds = send_voice.prepare_wav(payload, tmp, timeout=min(10, remaining-5))
+                def play(guard):
+                    return send_voice.send_prepared(chat, wav, seconds, guard, deadline(p))
+                return deliver(chat, payload, fp, kind, transport=play, voice_seconds=seconds)
+        # No state lock while waiting. Do not drop another person's short text
+        # simply because a voice recording has held the desktop for five seconds.
+        wait = 65 if kind == "send" else (18 if voice_seconds is not None else 8)
+        waiting_for_ui = True
+        with ui_lock(.15 if quick else max(0, min(wait, remaining-reserve))):
+            waiting_for_ui = False
+            if voice_seconds is not None and deadline(p) - time.time() <= reserve:
+                raise Rejected("insufficient_time")
             def guard():
                 check_row(chat,event_id,started,quick=quick)
 
@@ -275,9 +306,6 @@ def deliver(chat, payload, fp=None, kind="send", transport=None, extra=(), *, qu
                     delivered += int(ok)
             elif kind == "send":
                 ok, detail = listener.checked_text(chat,payload,guard)
-            elif kind == "voice":
-                from send_voice import send_voice
-                ok, detail = send_voice(chat,payload,guard)
             else:
                 fn = {"send-image":listener.send_image,"send-file":listener.send_file}[kind]
                 ok, detail = fn(chat,payload,guard)
@@ -294,6 +322,8 @@ def deliver(chat, payload, fp=None, kind="send", transport=None, extra=(), *, qu
             return reply
     except Exception as exc:
         reason = str(exc) if isinstance(exc,(Rejected,group_reply.MentionError)) else type(exc).__name__
+        if waiting_for_ui and isinstance(exc, TimeoutError):
+            reason = "desktop_busy_before_action"
         if started:
             superseded = (isinstance(exc,Rejected) or
                           (quick and isinstance(exc,group_reply.MentionError))) and not sticker and not delivered

@@ -62,7 +62,8 @@ cat "$trial/health.json"
 ## 4. 在 Muse 宿主更新并接管
 
 1. 使用运行 Hook 的账户，确认 `$HOME` 指向实际记忆目录。执行 `python3 -B "$pkg/examples/install_host.py" --check`。遇到自定义脚本先私下比对并保留必要适配，明确允许替换后才可加 `--replace-custom`。
-2. 执行 `python3 -B "$pkg/examples/install_host.py" --apply`。它安装或更新四个脚本，并调用 `--sync-only` 回读验证。核对 `ok=true`、`persona_version` 和 VM 上 `python3 -B service/persona.py --status` 的版本。主记忆只读时按 `HOOK.md` 的“保存微信设定”用平台记忆工具添加固定索引，再重试。每个新上下文只读一次同版设定，后续按版本更新。聊天笔记继续从 VM 按会话读取。
+2. 执行 `python3 -B "$pkg/examples/install_host.py" --apply`。它安装或更新五个脚本，并调用 `--sync-only` 回读验证。核对 `ok=true`、`persona_version` 和 VM 上 `python3 -B service/persona.py --status` 的版本。主记忆只读时按 `HOOK.md` 的“保存微信设定”用平台记忆工具添加固定索引，再重试。每个新上下文只读一次同版设定，后续按版本更新。聊天笔记继续从 VM 按会话读取。
+   对已使用 Fish 的实例，按 `HOOK.md` 第 5 节配置原生语音，执行 `python3 -B ~/hooks/scripts/voice.py --check`，核对脚本位置、ffprobe、SSH 二进制输入和 VM 依赖。同步第 3 至 5 节的实际 Worker 规则。不得为验收创建新账号或向未授权的会话发送消息。
 3. `platform_hook=unmanaged` 表示还需要你使用 **Muse 平台的 Hook 管理工具**。按 `examples/hook-config.example.json` 查找并更新原 Hook，首次才创建。若平台保存脚本正文，必须同步新版正文。按 `HOOK.md` 第 3、4 节更新实际 Worker 提示词和工具入口，保留权限边界，移除旧版分开发送和 `--complete` 的指令。核实运行环境提供 `HATCH_HOOK_RUNTIME`、`wake`、`silent`。保留单条串行监听，间隔 5 秒，脚本超时 60 秒。
 4. 仅当检查通过且用户授权启用时启用。升级时恢复原启用状态。确认平台回读到正确脚本、提示词及调度，检查实际运行记录。只有明确授权实发测试时才用指定测试群验证新的一次原生 @，核对同一 fp 的唤醒、发送确认和实际接收，确认只回复一次。未授权时等待自然事件或标注实发未验证。不能以 pending 清空代替送达证明。
 

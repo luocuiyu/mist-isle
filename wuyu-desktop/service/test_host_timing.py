@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -84,11 +86,40 @@ class HostTimingTests(unittest.TestCase):
         wrapper=self.home/"workspace/wuyu-service/vm_ssh.sh"
         request=dict(self.request,reply="a' $(false)\n中文",then=["继续"])
         route,remote=reply.command(request)
+        self.assertNotIn("adapter/ui_lock.py", remote)
         self.assertEqual(route,str(wrapper))
         self.assertEqual(shlex.split(remote)[-5:],
                          [request["chat"],request["reply"],"--fp",self.fp,"--then=继续"])
         wrapper.chmod(0o600)
         self.assertEqual(reply.command(request)[-2:],["wuyu-vm",remote])
+
+    def test_parallel_batch_voice_cannot_starve_text_and_report_wrong_fp(self):
+        text_ready = threading.Event()
+        def send(cmd, **kwargs):
+            item = json.loads(kwargs["input"])
+            if "text" in item:
+                if not text_ready.wait(2):
+                    raise TimeoutError()
+                self.assertTrue(cmd[2].endswith("/voice.py"))
+            else:
+                self.assertTrue(cmd[2].endswith("/reply.py"))
+                text_ready.set()
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(dict(
+                event_id=item["fp"] if "text" not in item else "d"*32, ok=True, completed=True)))
+        items = [dict(fp="b"*32, chat="other", text="ok", expires_at=time.time()+60), self.request]
+        with patch.object(reply.subprocess, "run", side_effect=send) as run:
+            rows = reply.batch(items)
+            self.assertEqual(run.call_count, 2)
+            self.assertEqual(rows[0]["result"], "unconfirmed")
+            self.assertTrue(rows[1]["completed"])
+            with self.assertRaises(ValueError):
+                reply.batch([self.request, self.request])
+            self.assertEqual(run.call_count, 2)
+
+    def test_late_text_never_starts_ssh(self):
+        with patch.object(reply.subprocess, "run") as run:
+            self.assertEqual(self.invoke(["--send"], dict(self.request, expires_at=time.time()-1)), 1)
+            run.assert_not_called()
 
     def test_idle_dry_run_and_invalid_marks_never_record(self):
         self.assertEqual(self.hook("SILENT no_change"), "SILENT")

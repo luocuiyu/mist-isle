@@ -255,6 +255,12 @@ def observe(st, chat, role, row, now, actor="Muse", participation_groups=None):
         if text in chat_memory.SWITCH or chat_memory.COMMAND.fullmatch(text):
             st["pending"]["memory_result"] = chat_memory.context(STATE,chat,role,chat,text)
     else:
+        # A speaker can withdraw their own voice request even after the usual
+        # follow-up window. Keep every other participant's pending turn intact.
+        if turns.known(who) and VOICE_DENY.search(re.sub(r"\s+", "", turns.main(text))):
+            for item in turns.all_pending(st):
+                if item.get("sender") == who and voice_requested(item):
+                    cancel(st,now,"voice_cancelled",item,chat)
         action, previous = turns.decide(st,who,text,now,actor)
         if st.get("muted"):
             if not engine.mention(text):
@@ -321,7 +327,7 @@ def observe(st, chat, role, row, now, actor="Muse", participation_groups=None):
     p = st["pending"]
     p["chat"] = chat
     version(st,now,previous or {},role,observed)
-    p["reply_mode"] = turns.reply_mode(p,role)
+    p["reply_mode"] = "voice" if voice_requested(p) else turns.reply_mode(p,role)
     if p["reply_mode"]=="ping" and delta in (0,1) and not previous and not st.get("waiting"):
         p["ping"] = True
     if group and (turns.bare(text) or text in engine.IMAGE):
@@ -376,6 +382,28 @@ def sticker_mode(st, pending, memory):
     return "optional"
 
 
+# Route only a direct request in the current turn. A voice bubble, a quoted
+# request, previous turns and background speakers cannot enable voice.
+VOICE_ASK = re.compile(
+    r"^(?:(?:请|你|麻烦|能不能|可以|能否|能|可不可以|帮我|给我|来|直接|再|就|试试|现在|这次|这条)[，,]?){0,6}"
+    r"(?:(?:用|以|换成|改成)(?:一条|一段|个)?(?:微信|原生)?语音(?:条)?(?:来|给我)?"
+    r"(?:说|读|念|喊|叫|讲|回|答|发|播|聊|复述|告诉|吧|$)"
+    r"|(?:发|来|回)(?:给我|我)?(?:一|个|段|条|下|两){0,3}(?:微信|原生)?语音(?!识别|转|助手|包|功能)"
+    r"|语音(?:条)?(?:回我|回复|回答|说一下|说一遍|读一下|念一下|吼一声))")
+VOICE_DENY = re.compile(r"(?:别|不要|不想|不用|不许|取消|停止|禁止|无需|拒绝).{0,8}语音"
+                        r"|语音.{0,5}(?:不要|算了|不用|取消|别发)|(?:改|换|只|用|请|直接)(?:成|用|回)?(?:打字|文字|文本)")
+
+
+def voice_requested(p):
+    if (p.get("channel") != "A" or p.get("continuous_stop")
+            or p.get("role") == "group" and not turns.known(p.get("sender"))
+            or (p.get("reply_input") or {}).get("action") == "clarify"):
+        return False
+    value = p.get("latest_related_content") or p["trigger"]["text"]
+    main = re.sub(r"\s+", "", turns.main(value))
+    return bool(VOICE_ASK.search(main) and not VOICE_DENY.search(main))
+
+
 def event(chat, st, role, p=None):
     p = p or st["pending"]
     t = dict(p["trigger"], fp=p["event_id"])
@@ -390,11 +418,17 @@ def event(chat, st, role, p=None):
     continuous = bool(p.get("continuous"))
     target = sender if role=="group" and turns.known(sender) and p["channel"]=="A" else None
     hint = ("同群不同 fp 分别答，只答 thread_msgs 中提问者，background_msgs 仅背景，不能猜作者。"
-            "有 reply_target 时内核只在首条原生@，正文不用写@。多条一次传，第二条起用 --then 参数。"
-            "文字 listener.py send，表情按 sticker_mode 用 sticker.py。各命令带原 chat 和 --fp，"
+            "有 reply_target 时内核只在首条原生@，正文不用写@。多条一次传，第二条起用 then 数组。"
+            "文字走 reply.py --send，多事件并行用 --batch-send。表情按 sticker_mode 用 sticker.py。保留原 chat、fp，"
             "过期就停，只有 completed=true 才算回复成功。")
     mode = p.get("reply_mode","normal")
-    if mode in ("ping","greeting"):
+    if voice_requested(p):
+        mode = "voice"
+        p["sticker_mode"] = "off"
+        hint = ("仅本轮明确要求原生语音时，立即将 {chat,fp,text,expires_at} 通过标准输入交给 "
+                "python3 -B ~/hooks/scripts/voice.py --send。fp=trigger.fp，text 仅含要说的话。"
+                "不要查队列、查接口、单独合成、传文件或补发。过期或结果不明即停。")
+    elif mode in ("ping","greeting"):
         hint = ("若为最新全文且没有补问，直接回一句自然短话，一次调用 reply.py --send。"
                 "无需查记忆、查队列、搜表情或汇报步骤。原 chat 和 trigger.fp 必须保留，"
                 "内核负责@。若已答或过期就结束，禁止重发。")
@@ -409,12 +443,14 @@ def event(chat, st, role, p=None):
                 operation=p.get("operation"),context_read=15 if continuous else 6,delivery=hint)
     if role=="group":
         data["preview"]=latest or t["text"]
+    if full and p.get("context_at"):
+        data["context_at"] = p["context_at"]
     return context_read.scope(data,full or st.get("previews",[]))
 
 
 def rank(e):
     return (-e["priority"], not bool(e.get("supersedes")),
-            e.get("reply_mode","normal")=="normal", e["due_at"])
+            {"ping":0,"greeting":0,"voice":2}.get(e.get("reply_mode"),1), e["due_at"])
 
 
 def ready(states, roles, now, visible):
@@ -480,7 +516,7 @@ def recover(st, chat, task, msgs, now):
         engine.install(isolated,dict(text=text,fp=key,sender="unknown",source="B",
                                      ts=task["ts"],priority=9))
         p = isolated["pending"]
-        p.update(context_msgs=msgs[-20:],thread_id=secrets.token_hex(12),chat=chat)
+        p.update(context_msgs=msgs[-20:],context_at=now,thread_id=secrets.token_hex(12),chat=chat)
         turns.push(st,p)
         version(st,task["ts"],{},"group",latest_possible(task["row"],task["ts"]))
         if st.get("waiting") and st["waiting"][0].get("created",0)>task["ts"]:

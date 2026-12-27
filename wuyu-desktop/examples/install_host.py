@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the four Linux Muse helpers. Pause the platform Hook before --apply."""
+"""Install the Linux Muse helpers. Pause the platform Hook before --apply."""
 import argparse
 import hashlib
 import json
@@ -15,12 +15,18 @@ SOURCE = Path(__file__).resolve().parent
 HOOK = "wuyu-desktop-watch.sh"
 # Last untracked release (b5c3305). Later installs record their own file hashes.
 LEGACY = {
+    "voice.py": None,
     "muse_persona.py": "e590f5c6f13fea66a530c92a29f120a0501206a5d4e31110ac8d3e209c67f4cc",
     "reply.py": "cc43bbdd5de7540fe9832910adcb9680b2da9b16574a73cd59910d061a449910",
     "sticker.py": "122dd837a6f1fad97341ff2ac413bd229cd63fa01253cd622fd72c0af319baa3",
     HOOK: "8ed66f766ad15ba24ce778d6098f652314e6165b1c36b92d9aaa90018be369e0",
 }
 RECEIPT = ".wuyu-host.json"
+# Earlier direct copies did not record hashes. Accept only verified upstream builds.
+PREVIOUS = {
+    HOOK: "e2b8e7a2f398c65a0a83e1cf8053a2ba42ae080fc9570d53902abeeeccf2b38f",
+    "reply.py": "8703fc746f38e9b9f59fe7497b0b59b846cc6e285f439bbe1cd3a204dbfc2742",
+}
 
 
 def digest(data):
@@ -78,7 +84,7 @@ def setup(home, args, report):
         old = dest.read_bytes() if dest.exists() else None
         if old != data or dest.stat().st_mode & 0o777 != 0o700:
             changes.append(name)
-        if old is not None and digest(old) not in (legacy, previous.get(name), hashes[name]):
+        if old is not None and digest(old) not in (legacy, PREVIOUS.get(name), previous.get(name), hashes[name]):
             custom[name] = {"installed": digest(old), "release": hashes[name]}
     report.update(changes=changes, custom=custom)
     if custom and not args.replace_custom:

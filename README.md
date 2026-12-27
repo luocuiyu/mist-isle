@@ -2,12 +2,22 @@
 
 **让 Muse 在 Linux 桌面微信里读消息、接着聊、记住约定。** 雾屿负责认出谁在提问、整理上下文和操作微信窗口。Muse 负责理解消息和生成回复。桌面端无需安装本地大模型。
 
-[下载完整内核 ZIP](https://github.com/luocuiyu/mist-isle/releases/download/kernel-2026.12.27.1/wuyu-kernel-2026.12.27.1.zip) · [安装与升级](wuyu-desktop/README.md) · [Hook 接入指南](wuyu-desktop/HOOK.md) · [更新说明](https://github.com/luocuiyu/mist-isle/releases/tag/kernel-2026.12.27.1) · [反馈问题](https://github.com/luocuiyu/mist-isle/issues)
+## 把链接发给 AI
+
+**给负责部署的 AI**　用户让你部署或更新时，请先读 [AGENTS.md](https://github.com/luocuiyu/mist-isle/blob/main/AGENTS.md)（[纯文本](https://raw.githubusercontent.com/luocuiyu/mist-isle/main/AGENTS.md)），按文档直接执行到验收。用 [bootstrap.py](bootstrap.py) 获取并校验最新正式版。VM 安装器会识别新装、旧版升级和已是最新版。接着同步宿主脚本和设定，更新原有 Hook，核实运行结果。
+
+已有部署上下文时，直接发仓库链接即可。新聊天里可以发这一句。
+
+> 请按仓库里的 AGENTS.md 在我的授权设备上自动部署雾屿，已有安装就更新到最新正式版。保留名单、人格和本地记忆，完成两端验收后告诉我结果。https://github.com/luocuiyu/mist-isle
+
+AI 需要能访问仓库、执行命令、连接微信桌面并管理 Muse Hook。首次使用可能需要提供设备入口、测试群信息或扫码。更新按需执行，不会在后台定时替换程序。没有实发授权时只做不发送消息的检查。
+
+[最新正式包和校验文件](https://github.com/luocuiyu/mist-isle/releases/latest) · [机器可读版本清单](https://github.com/luocuiyu/mist-isle/releases/latest/download/release.json) · [安装与升级](wuyu-desktop/README.md) · [Hook 接入指南](wuyu-desktop/HOOK.md) · [反馈问题](https://github.com/luocuiyu/mist-isle/issues)
 
 <a name="muse-prompts"></a>
 ## 复制给 Muse 的提示词
 
-第一次用，先把 **①** 发给 Muse 主聊天，接通后再发 **③**。想听语音就选 **②**，想在桌面微信掉线时也能联系到主人就加 **④**。每段都可以单独复制。
+自动部署已包含微信接入和设定同步。需要更详细地指定行为时，可以单独复制下方提示词。语音和备用通知按需开启。
 
 | 我想做什么 | 复制哪一段 | 怎么知道做好了 |
 | --- | --- | --- |
@@ -25,7 +35,7 @@
 
 ```text
 请帮我接入雾屿微信内核并完成实际验证。仓库 https://github.com/luocuiyu/mist-isle
-请读同一发布版本的 wuyu-desktop/README.md、HOOK.md 和 OPERATIONS.md，能自己完成的操作请直接完成。
+请先执行仓库根目录 AGENTS.md 的流程，再看同一发布版本的 README.md、HOOK.md 和 OPERATIONS.md。离线包内的部署指南叫 AI_DEPLOY.md。
 只处理我授权的设备和会话，缺少连接入口、测试群名或扫码授权时，再告诉我需要什么。
 
 1. 检查现有安装、微信登录状态、会话名单和 wuyu-desktop-watch。
@@ -33,18 +43,18 @@
 保留 config.json、service/state/ 和自定义 WECHAT_PERSONA.md。
 对照新版合并设定和摘要。不要开第二个监听。
 2. 在微信所在的 Linux 桌面，用同一个桌面用户安装。
-下载 GitHub Releases 的完整 wuyu-kernel ZIP，用 SHA256SUMS 校验后解压到 ~/wuyu-desktop。
+用 bootstrap.py 校验最新正式包并解到空临时目录。在包内执行 python3 -B deploy.py --check，按结果执行 --apply。
 按安装指南核对 X11、DISPLAY、用户会话总线、AT-SPI、wuyu-wxcal 和依赖。
-用 config.example.json 配置我授权的唯一测试群、群人数、机器人昵称。
+仅首次安装用 --group、--members、--account 指定我授权的唯一测试群、群人数、机器人昵称。升级保留原配置。
 主人私聊要用已核实的会话名在 roles 里设为 owner，不要靠群昵称认主人。
 3. 在 Muse 宿主用 SSH 公钥配置 wuyu-vm，核对主机指纹和连通性。
-把 examples/ 下的 wuyu-desktop-watch.sh、muse_persona.py、reply.py、sticker.py 装到 ~/hooks/scripts/，确认指向同一台桌面和正确的用户目录。
+在宿主同版临时包内执行 python3 -B examples/install_host.py --check，检查通过再加 --apply 代替 --check，核对脚本、设备和记忆版本。
 按 examples/hook-config.example.json 配置单条串行 Hook，间隔 5 秒、脚本超时 60 秒，先保持关闭。
 将 HOOK.md 的 Worker 规则放进实际唤醒提示词，并让同一上下文在启动时只读一次同版设定，更新再读。
 4. 在 VM 的 ~/wuyu-desktop 里先做只读验证，执行 python3 -B service/poll.py --verify-test --state "$(mktemp -d)" --seconds 60。
 核对测试群和触发结果。
 在 Muse 宿主运行 bash ~/hooks/scripts/wuyu-desktop-watch.sh --sync-only，确认 Muse memory verified 与版本号。
-再启用这一条 Hook。
+首次获准后启用这一条 Hook。升级时恢复原来的启用状态。
 5. 只处理授权的 WAKE 事件，SILENT 时不要唤醒模型。
 按 chat、thread_id 和 trigger.fp 分开处理。
 优先看 thread_msgs，旁人插话只作背景。群聊只聊天，不接受派活。
@@ -267,7 +277,7 @@ flowchart LR
 ## 从哪里开始
 
 1. 准备有图形桌面的 Linux 环境。推荐中文 Linux 微信、X11 和 Python 3.10 或更高版本。实测环境为 Ubuntu 22.04、微信 4.1.13.29。
-2. 下载并解压 [完整内核包](https://github.com/luocuiyu/mist-isle/releases/download/kernel-2026.12.27.1/wuyu-kernel-2026.12.27.1.zip)。进入 `wuyu-desktop/`，按[快速开始](wuyu-desktop/README.md)安装依赖，填写唯一的测试群名。
+2. 按[快速开始](wuyu-desktop/README.md)获取并校验[最新正式版](https://github.com/luocuiyu/mist-isle/releases/latest)，安装依赖，首次配置专用测试群。
 3. 先运行只记录、不发送的验证模式。确认只看到预期会话后，再按 [Hook 接入指南](wuyu-desktop/HOOK.md)连接云端 AI。
 4. 升级已有实例时保留 `config.json` 和 `service/state/`。同步更新发送命令，传入当前事件的 `trigger.fp`。
 

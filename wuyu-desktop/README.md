@@ -19,17 +19,19 @@
 
 ## 1. 获取内核
 
-在 Ubuntu 桌面的普通用户终端运行。已有安装请先看下方的升级说明。解压目录为 `~/wuyu-desktop`，使用 Git 克隆时也可以直接进入仓库中的同名目录。
+在 Ubuntu 桌面使用登录微信的普通用户和 Python 3.10+。已有安装先阅读[升级、停止与回退](#升级停止与回退)。AI 可以直接按[部署指南](https://github.com/luocuiyu/mist-isle/blob/main/AGENTS.md)执行。包内同一份指南叫 `AI_DEPLOY.md`。
+
+下列命令只取最新正式版、校验、解包和检查，目标默认是 `~/wuyu-desktop`。需联网下载时可在宿主执行前四条命令，再通过 SSH 将同版临时包复制到 VM 并设置 `pkg`。已有发布清单和 ZIP 时，给下载工具加 `--offline "$assets"` 指定二者所在目录。
 
 ```bash
-cd "$HOME"
-base='https://github.com/luocuiyu/mist-isle/releases/download/kernel-2026.12.27.1'
-curl -fLO "$base/wuyu-kernel-2026.12.27.1.zip" &&
-curl -fLO "$base/SHA256SUMS" &&
-grep -F '  wuyu-kernel-2026.12.27.1.zip' SHA256SUMS | sha256sum --check - &&
-unzip -n wuyu-kernel-2026.12.27.1.zip &&
-cd ~/wuyu-desktop
+umask 077
+work="$(mktemp -d)" &&
+curl -fsSL --retry 3 https://raw.githubusercontent.com/luocuiyu/mist-isle/main/bootstrap.py -o "$work/bootstrap.py" &&
+pkg="$(python3 -B "$work/bootstrap.py" --dest "$work/release")" &&
+python3 -B "$pkg/deploy.py" --check
 ```
+
+先确认返回 `ok=true`。如有本地改动冲突，请先比对差异。只有确认替换这些程序文件时才使用 `--apply --replace-custom`。安装器不会覆盖本地配置、记忆、自定义人格或未纳入清单的文件。
 
 ## 2. 准备桌面环境
 
@@ -38,7 +40,7 @@ cd ~/wuyu-desktop
 ```bash
 sudo apt update
 sudo mkdir -p /usr/lib/wuyu-wxcal
-sudo apt install ./kernel/wuyu-wxcal_0.5.17_all.deb python3-gi gir1.2-atspi-2.0 at-spi2-core xdotool xclip
+sudo apt install "$pkg/kernel/wuyu-wxcal_0.5.17_all.deb" python3-gi gir1.2-atspi-2.0 at-spi2-core xdotool xclip python3-pil gir1.2-gtk-3.0
 gsettings set org.gnome.desktop.interface toolkit-accessibility true
 ```
 
@@ -61,17 +63,22 @@ wuyu-wxcal window
 
 正常时会显示 `available` 和窗口位置。这里没有执行发送命令。
 
-## 3. 填写会话名单
+## 3. 安装与会话名单
+
+按第 1 步的 `action` 只执行对应的一项。首次安装时，将下面三个变量设为实际获准的值。默认只启用该测试群，不会自动添加主人或开启主动聊天。
 
 ```bash
-cd ~/wuyu-desktop
-umask 077
-cp -n config.example.json config.json
-chmod 600 config.json
-nano config.json
+# install
+python3 -B "$pkg/deploy.py" --apply --account "${account:?}" --group "${group:?}" --members "${members:?}"
+
+# upgrade
+python3 -B "$pkg/deploy.py" --apply
+
+# current 或安装完成后复核
+python3 -B "$pkg/deploy.py" --check
 ```
 
-示例只启用一个名为“测试”的三人群，没有启用任何私聊。
+检查 `action=current`，然后核对 `~/wuyu-desktop/config.json`。下方示例只启用一个名为“测试”的三人群，没有启用任何私聊。
 
 ```json
 {
@@ -178,7 +185,7 @@ python3 -B ~/hooks/scripts/sticker.py send '测试' "$choice" --fp "$fp"
 
 ## 升级、停止与回退
 
-1. 暂停旧 Hook，等正在发送的消息完成。把旧安装目录备份到仅本人可读的位置。
-2. 将新版解压到新目录，保留自己的 `config.json` 和 `service/state/`，勿用示例覆盖。新旧进程不能共用状态目录同时运行。
-3. 按 [Hook 接入指南](HOOK.md) 同步宿主脚本和回复规则。要用原生表情包，请一并安装 `examples/sticker.py`，确认宿主能读取预览图。检查 AI 侧发送命令携带 `--fp`，运行单测和只读验证，再启用一条 Hook。此前遗留的旧格式待回复项可能失效，先人工核对。
-4. 停止时禁用宿主 Hook，等待当前轮询结束。回退时恢复整套备份并恢复匹配版本的 Hook，先检查近期已发消息，避免重发。
+1. 记录原 Hook 配置和启用状态，私下备份平台提示词、两端设置及记忆。等待队列排空后暂停旧 Hook，等当前轮询退出。不要让两个版本同时操作桌面。
+2. 按第 1 至 4 步操作。安装器检测到桌面忙或待回复项会拒绝写入。上版没有清单，安装器会对照 `kernel-2026.12.27.1` 的文件摘要识别冲突。更新时只改清单中有差异的程序和文档，先在同级私有目录备份，写入失败会尝试还原。
+3. 在 Muse 宿主同版临时包中运行 `python3 -B examples/install_host.py --check`，核对后运行 `python3 -B examples/install_host.py --apply`。它安装四个脚本，调用 `--sync-only` 验证设定，失败时还原脚本。按 [Hook 接入指南](HOOK.md) 更新平台里的实际脚本、提示词和回复工具。校验通过后恢复原启用状态，只留一条 Hook。
+4. 停止时禁用宿主 Hook，等待当前轮询结束。需要回退时，先确认当前没有发送任务。在 VM 的 `backup` 路径中核对 `ADDED.json`，将其中列出的新程序移到私有隔离目录，再按相对路径还原备份中的其余文件，包括旧版清单（如有）。不要覆盖现有 `service/state/`、名单或聊天记忆。宿主从自己的 `backup` 恢复原脚本和 `.wuyu-host.json`（旧版没有时移出新回执），恢复平台配置，按旧版规则重新核对微信专题。手动核对已发消息，确认没有重发风险后才恢复原启用状态。

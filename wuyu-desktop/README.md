@@ -10,12 +10,11 @@
 
 ```bash
 cd "$HOME"
-base='https://github.com/luocuiyu/mist-isle/releases/download/kernel-2026.12.27'
-curl -fLO "$base/wuyu-kernel-2026.12.27.zip"
-curl -fLO "$base/SHA256SUMS"
-grep '  wuyu-kernel-2026.12.27.zip$' SHA256SUMS | sha256sum -c -
-# 校验输出 OK 后继续
-unzip -n wuyu-kernel-2026.12.27.zip
+base='https://github.com/luocuiyu/mist-isle/releases/download/kernel-2026.12.27.1'
+curl -fLO "$base/wuyu-kernel-2026.12.27.1.zip" &&
+curl -fLO "$base/SHA256SUMS" &&
+grep -F '  wuyu-kernel-2026.12.27.1.zip' SHA256SUMS | sha256sum --check - &&
+unzip -n wuyu-kernel-2026.12.27.1.zip &&
 cd ~/wuyu-desktop
 ```
 
@@ -134,7 +133,7 @@ python3 -B service/poll_loop.py
 
 ### 搜索和发送微信原生表情包
 
-请使用新版源码，旧版 `kernel-2026.12.27` 发布包不含此工具。Ubuntu 还需安装 `sudo apt install python3-pil gir1.2-gtk-3.0`。工具使用微信自己的表情搜索，提供编号预览图，不含图像识别服务。只用简短关键词（1 至 24 个字符），避免把聊天原文或个人隐私交给微信搜索。
+从 `kernel-2026.12.27.1` 起，完整 ZIP 已包含表情工具。Ubuntu 还需安装 `sudo apt install python3-pil gir1.2-gtk-3.0`。工具使用微信自己的表情搜索，提供编号预览图，不含图像识别服务。只用简短关键词（1 至 24 个字符），避免把聊天原文或个人隐私交给微信搜索。
 
 先试搜。命令会打开名单内的目标会话，不会发消息。省略 `--fp` 时只可预览，返回 `sendable=false`。
 
@@ -168,5 +167,5 @@ python3 -B ~/hooks/scripts/sticker.py send '测试' "$choice" --fp "$fp"
 
 1. 暂停旧 Hook，等正在发送的消息完成。把旧安装目录备份到仅本人可读的位置。
 2. 将新版解压到新目录，保留自己的 `config.json` 和 `service/state/`，勿用示例覆盖。新旧进程不能共用状态目录同时运行。
-3. 检查 AI 侧发送命令携带 `--fp`，运行单测和只读验证，再启用一条 Hook。此前遗留的旧格式待回复项可能失效，先人工核对。
+3. 按 [Hook 接入指南](HOOK.md) 同步宿主脚本和回复规则。要用原生表情包，请一并安装 `examples/sticker.py`，确认宿主能读取预览图。检查 AI 侧发送命令携带 `--fp`，运行单测和只读验证，再启用一条 Hook。此前遗留的旧格式待回复项可能失效，先人工核对。
 4. 停止时禁用宿主 Hook，等待当前轮询结束。回退时恢复整套备份并恢复匹配版本的 Hook，先检查近期已发消息，避免重发。

@@ -2,7 +2,7 @@
 
 **让云端 AI 接管 Linux 桌面微信。** 雾屿在已登录的微信窗口中读取新消息，判断哪些消息需要回复，再把事件交给 Muse 或其他 AI 宿主。AI 生成回答后，雾屿核对会话和消息版本，操作微信发送，并过滤自己的发送回声。
 
-[下载微信内核 ZIP](https://github.com/luocuiyu/mist-isle/releases/download/kernel-2026.12.27/wuyu-kernel-2026.12.27.zip) · [安装与使用](wuyu-desktop/README.md) · [接入 Muse](wuyu-desktop/HOOK.md) · [更新说明](https://github.com/luocuiyu/mist-isle/releases/tag/kernel-2026.12.27) · [反馈问题](https://github.com/luocuiyu/mist-isle/issues)
+[下载微信内核 ZIP](https://github.com/luocuiyu/mist-isle/releases/download/kernel-2026.12.27.1/wuyu-kernel-2026.12.27.1.zip) · [安装与使用](wuyu-desktop/README.md) · [接入 Muse](wuyu-desktop/HOOK.md) · [更新说明](https://github.com/luocuiyu/mist-isle/releases/tag/kernel-2026.12.27.1) · [反馈问题](https://github.com/luocuiyu/mist-isle/issues)
 
 ## 工作方式
 
@@ -21,6 +21,8 @@ flowchart LR
 
 | 场景 | 处理方式 |
 | --- | --- |
+| 想用一张表情包接话 | Muse 根据语境搜索微信原生表情，查看编号预览，选一张发送。内核重新核对图片和会话，结果不明时不重发。 |
+| 修改微信人格或回复偏好 | 更新 [微信设定](wuyu-desktop/WECHAT_PERSONA.md)，配置好同步脚本后，Muse 按版本保存并回读核对。 |
 | 多个会话同时来消息 | 每个会话独立记录待回复项。明确的 @ 和私聊可以先唤醒，慢速全文补读在另一个进程完成。 |
 | 群里多人连续追问 | 合并短时间的消息，保留最近提问者。原提问人 15 秒内追问一次，可接续原问题。 |
 | AI 还在生成，问题已经更新 | 发送前再次读取当前状态并检查事件版本。过期、已被替换或话题已经推进的回复会被拦截。 |
@@ -29,7 +31,7 @@ flowchart LR
 ## 从哪里开始
 
 1. 准备有图形桌面的 Linux 环境。推荐中文 Linux 微信、X11 和 Python 3.10 或更高版本。实测环境为 Ubuntu 22.04、微信 4.1.13.29。
-2. 下载并解压 [完整内核包](https://github.com/luocuiyu/mist-isle/releases/download/kernel-2026.12.27/wuyu-kernel-2026.12.27.zip)。进入 `wuyu-desktop/`，按[快速开始](wuyu-desktop/README.md)安装依赖，填写唯一的测试群名。
+2. 下载并解压 [完整内核包](https://github.com/luocuiyu/mist-isle/releases/download/kernel-2026.12.27.1/wuyu-kernel-2026.12.27.1.zip)。进入 `wuyu-desktop/`，按[快速开始](wuyu-desktop/README.md)安装依赖，填写唯一的测试群名。
 3. 先运行只记录、不发送的验证模式。确认只看到预期会话后，再按 [Hook 接入指南](wuyu-desktop/HOOK.md)连接云端 AI。
 4. 升级已有实例时保留 `config.json` 和 `service/state/`。同步更新发送命令，传入当前事件的 `trigger.fp`。
 

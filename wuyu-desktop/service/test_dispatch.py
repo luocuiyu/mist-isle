@@ -6,6 +6,7 @@ import tempfile
 import unittest
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 import dispatch as d
 import delivery as sender
@@ -14,6 +15,10 @@ import subprocess
 import poll
 
 real_fresh = sender.fresh
+
+
+class StickerError(RuntimeError):
+    pass
 
 
 def row(text, n=0, tag=False):
@@ -63,6 +68,109 @@ class Tests(unittest.TestCase):
             guard()
             return True,"sent"
         return sender.deliver(chat,"my answer",fp,transport=transport or ok)
+
+    def sticker(self,fp,send,token="candidate-id"):
+        fake=SimpleNamespace(send=send, StickerError=StickerError)
+        with patch.dict("sys.modules", stickers=fake):
+            return sender.deliver("me",token,fp,kind="send-sticker")
+
+    def test_sticker_requires_candidate_and_explicit_current_fp(self):
+        fp=self.ask()
+        for version,token,reason in [(None,"id","fp_required"),("old","id","superseded"),
+                                     (fp," ","empty_payload")]:
+            result=self.sticker(version,None,token)
+            self.assertEqual(result["result"],reason)
+        self.assertEqual(self.st()["pending"]["event_id"],fp)
+        self.assertNotIn("sending",self.st())
+
+    def test_sticker_preparation_failure_allows_text_fallback(self):
+        fp=self.ask()
+        def prepare(chat,token,version,guard,claim):
+            guard()
+            self.assertNotIn("sending",self.st())
+            raise StickerError("candidate_changed")
+        result=self.sticker(fp,prepare)
+        self.assertEqual(result["result"],"candidate_changed")
+        self.assertNotIn("sending",self.st())
+        self.assertNotIn("echoes",self.st())
+        self.assertTrue(self.send(fp)["ok"])
+
+    def test_sticker_claim_checks_new_preview_after_search(self):
+        fp=self.ask()
+        def prepare(chat,token,version,guard,claim):
+            guard()
+            self.rows["me"]=row("newer",2)
+            claim()
+            self.fail("obsolete sticker clicked")
+        result=self.sticker(fp,prepare)
+        self.assertEqual(result["result"],"no_current_event")
+        self.assertEqual(self.st()["pending"]["trigger"]["text"],"newer")
+        self.assertNotIn("sending",self.st())
+
+    def test_sticker_echo_before_and_after_confirmation(self):
+        fp=self.ask()
+        def click(chat,token,version,guard,claim):
+            self.assertEqual((chat,token,version),("me","candidate-id",fp))
+            claim()
+            self.assertEqual(self.st()["sending"]["id"],fp)
+            self.rows["me"]=row("[表情]")
+            guard()
+            return True,"sent"
+        result=self.sticker(fp,click)
+        self.assertTrue(result["completed"],result)
+        self.assertNotIn("pending",self.st())
+        self.assertNotIn("candidate-id",json.dumps(self.st()))
+        self.assertTrue(sender.acknowledge("me","",fp)["ok"])
+        self.assertFalse(self.send(fp)["ok"])
+        self.now=time.time()
+        self.rows["me"]=row("[动画表情]")
+        self.advance()
+        self.assertNotIn("pending",self.st())
+        self.rows["me"]=row("[动画表情] 收到")
+        self.advance()
+        self.assertNotIn("pending",self.st())
+        self.rows["me"]=row("[动画表情] 收到",1)
+        self.advance()
+        self.assertEqual(self.advance()[0]["trigger"]["text"],"[动画表情] 收到")
+
+    def test_only_native_sticker_claims_match_sticker_captions(self):
+        st={"last_self_send":dict(ts=self.now,content="[动画表情]",sticker=True)}
+        for preview in ["[动画表情] 收到", "[表情] 好的", "[表情]"]:
+            self.assertTrue(d.echo(st,preview,0,self.now+2))
+            self.assertFalse(d.echo(st,preview,1,self.now+2))
+            self.assertFalse(d.echo(st,preview,0,self.now+16))
+        for preview in ["甲: [动画表情] 收到", "[图片] 收到", "[表情]有点奇怪", "[表情] 好\n明天"]:
+            self.assertFalse(d.echo(st,preview,0,self.now+2))
+        st["last_self_send"].pop("sticker")
+        self.assertFalse(d.echo(st,"[动画表情] 收到",0,self.now+2))
+
+    def test_sticker_post_claim_exception_cannot_retry(self):
+        fp=self.ask()
+        def click(chat,token,version,guard,claim):
+            claim()
+            raise StickerError("lost_confirmation")
+        result=self.sticker(fp,click)
+        self.assertIn("unconfirmed",result["result"])
+        self.assertEqual(self.st()["last_drop"],"unconfirmed")
+        self.assertFalse(self.send(fp)["ok"])
+        self.assertTrue(d.echo(self.st(),"[表情]",0,time.time()))
+        self.assertFalse(d.echo(self.st(),"[图片]",0,time.time()))
+
+    def test_sticker_failed_click_keeps_newer_pending(self):
+        fp=self.ask()
+        def click(chat,token,version,guard,claim):
+            claim()
+            self.rows["me"]=row("correction",2)
+            guard()
+            self.fail("stale guard")
+        result=self.sticker(fp,click)
+        self.assertIn("unconfirmed",result["result"])
+        self.assertEqual(self.st()["pending"]["trigger"]["text"],"correction")
+        self.assertNotIn("sending",self.st())
+
+    def test_literal_text_is_not_a_sticker_alias(self):
+        st={"last_self_send":dict(ts=self.now,content="[动画表情]")}
+        self.assertFalse(d.echo(st,"[表情]",0,self.now+1))
 
     def test_simultaneous(self):
         self.rows.update(me=row("hi",1),g=row("甲: @Muse 测试",1,True),

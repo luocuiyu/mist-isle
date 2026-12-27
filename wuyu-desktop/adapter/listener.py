@@ -524,6 +524,10 @@ if __name__ == "__main__":
     if len(sys.argv) >= 3 and sys.argv[1] == "read":
         ok, result = read_messages(sys.argv[2], int(sys.argv[3]) if len(sys.argv)>3 else 20)
         print(_json.dumps({"ok": ok, "messages": result}, ensure_ascii=False))
+    elif sys.argv[1:2] in (["search-sticker"], ["send-sticker"]):
+        _ensure_env()
+        from stickers import cli
+        sys.exit(cli(sys.argv[1], sys.argv[2:]))
     elif len(sys.argv) >= 4 and sys.argv[1] in ("send","send-image","send-file"):
         from delivery import cli
         sys.exit(cli(sys.argv[2],sys.argv[3],sys.argv[4:],sys.argv[1]))

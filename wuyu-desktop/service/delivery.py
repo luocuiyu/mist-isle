@@ -3,7 +3,7 @@ import json
 import time
 
 from dispatch import (transaction, ui_lock, normalize, observe, expire, log,
-                      deadline, engine, cancel)
+                      deadline, engine, cancel, STICKER_PREVIEWS)
 import listener
 
 
@@ -40,6 +40,13 @@ def fresh(chat):
     return vars(row)
 
 
+def _echo_record(claim, now):
+    record = dict(ts=now, content=claim["content"])
+    if claim.get("sticker"):
+        record["sticker"] = True
+    return record
+
+
 def check_row(chat, fp, active=False):
     # Commit any newer messages even when the current worker must abort.
     start = time.time()
@@ -59,7 +66,7 @@ def check_row(chat, fp, active=False):
             result = validate(st,roles[chat],fp,now,active,before_lock=not active)
             if not active and st.get("sending"):
                 old = st.pop("sending")
-                st["echoes"] = (st.get("echoes", []) + [dict(ts=now,content=old["content"])])[-4:]
+                st["echoes"] = (st.get("echoes", []) + [_echo_record(old, now)])[-4:]
                 log("delivery.jsonl",chat=chat,event_id=old["id"],action="orphaned_claim")
         except Rejected as exc:
             result = exc
@@ -78,11 +85,10 @@ def finish(chat, event_id, confirmed, reason):
         st.pop("sending")
         current = st.get("pending",{}).get("event_id") == event_id
         if confirmed:
-            text = sending["content"]
             old = st.get("last_self_send")
             if old:
                 st["echoes"] = (st.get("echoes",[])+[old])[-4:]
-            st["last_self_send"] = dict(ts=now, content=text)
+            st["last_self_send"] = _echo_record(sending, now)
             st["cooldown_until"] = now + engine.COOLDOWN
             st["receipts"] = (st.get("receipts",[])+[event_id])[-24:]
             if current:
@@ -92,7 +98,7 @@ def finish(chat, event_id, confirmed, reason):
                 st.pop("pending")
         elif reason != "superseded":
             # A click with no confirmation may still have delivered. Never auto-retry.
-            st["echoes"] = (st.get("echoes",[])+[dict(ts=now,content=sending["content"])])[-4:]
+            st["echoes"] = (st.get("echoes",[])+[_echo_record(sending, now)])[-4:]
             if current:
                 cancel(st,now,"unconfirmed")
         log("delivery.jsonl",chat=chat, event_id=event_id, action=reason,
@@ -110,31 +116,55 @@ def acknowledge(chat, text, fp):
 
 
 def deliver(chat, payload, fp=None, kind="send", transport=None):
-    marker = {"send-image":"[图片]", "send-file":"[文件]", "voice":"[语音]"}.get(kind,payload)
+    sticker = kind == "send-sticker"
+    marker = {"send-image":"[图片]", "send-file":"[文件]", "voice":"[语音]",
+              "send-sticker":STICKER_PREVIEWS[0]}.get(kind,payload)
     event_id = None
     started = False
     try:
-        if not payload.strip():
+        if not payload or not payload.strip():
             raise Rejected("empty_payload")
+        if sticker and not fp:
+            raise Rejected("fp_required")
         with transaction() as (states,cfg,roles):
             if chat not in roles:
                 raise Rejected("not_allowed")
             event_id = validate(states.get(chat,{}),roles[chat],fp,time.time(),before_lock=True)
         with ui_lock(4):
-            # The caller may have waited for another worker's desktop access.
-            check_row(chat,event_id)
-            with transaction() as (states,cfg,roles):
-                st = states.get(chat,{})
-                now = time.time()
-                validate(st,roles.get(chat),event_id,now)
-                st["sending"] = dict(id=event_id,content=marker,ts=now,
-                                     ttl=150 if kind=="voice" else 95)
-                log("delivery.jsonl",chat=chat,action="sending",event_id=event_id,
-                    age=round(now-st["pending"]["created"],3),kind=kind)
-            started = True
             def guard():
-                check_row(chat,event_id,True)
-            if transport is not None:
+                check_row(chat,event_id,started)
+
+            def claim():
+                nonlocal started
+                if started:
+                    raise Rejected("already_claimed")
+                guard()
+                with transaction() as (states,cfg,roles):
+                    st = states.get(chat,{})
+                    now = time.time()
+                    validate(st,roles.get(chat),event_id,now)
+                    st["sending"] = dict(id=event_id,content=marker,ts=now,
+                                         ttl=150 if kind=="voice" else 95)
+                    if sticker:
+                        st["sending"]["sticker"] = True
+                    log("delivery.jsonl",chat=chat,action="sending",event_id=event_id,
+                        age=round(now-st["pending"]["created"],3),kind=kind)
+                started = True
+
+            if not sticker:
+                claim()
+            if sticker:
+                # Finding a candidate must not consume the event. Register the
+                # intent only once the adapter is about to click the sticker.
+                guard()
+                import stickers
+                try:
+                    ok, detail = stickers.send(chat,payload,fp,guard,claim)
+                except stickers.StickerError as exc:
+                    raise Rejected(str(exc)) from exc
+                if not started:
+                    raise Rejected("sticker_not_claimed")
+            elif transport is not None:
                 ok, detail = transport(guard)
             elif kind == "send":
                 ok, detail = listener.checked_text(chat,payload,guard)
@@ -148,9 +178,12 @@ def deliver(chat, payload, fp=None, kind="send", transport=None):
             return dict(ok=ok, result=detail if ok else "unconfirmed; verify before retry",
                         event_id=event_id, completed=ok)
     except Exception as exc:
-        if started:
-            finish(chat,event_id,False,"superseded" if isinstance(exc,Rejected) else "unconfirmed")
         reason = str(exc) if isinstance(exc,Rejected) else type(exc).__name__
+        if started:
+            superseded = isinstance(exc,Rejected) and not sticker
+            finish(chat,event_id,False,"superseded" if superseded else "unconfirmed")
+            if sticker:
+                reason = "unconfirmed; verify before retry: " + reason
         log("delivery.jsonl",chat=chat if event_id else None,event_id=event_id,
             action="refused",reason=reason)
         return dict(ok=False, result=reason, event_id=event_id, completed=False)

@@ -109,13 +109,29 @@ def normalize(text):
     return "".join(unicodedata.normalize("NFKC", text or "").replace("\u200b", "").split())
 
 
+# The native sticker preview can differ between clients. Only claims from
+# the sticker tool use aliases, never literal text messages with these words.
+STICKER_PREVIEWS = ("[动画表情]", "[表情]")
+
+
+def sticker_preview(text):
+    # Linux WeChat first reports "[动画表情]", then "[动画表情] 收到".
+    return any(text == marker or
+               (text.startswith(marker + " ") and len(text) <= len(marker)+65
+                and "\n" not in text and "\r" not in text)
+               for marker in STICKER_PREVIEWS)
+
+
 def echo(st, text, delta, now):
     if delta > 0:
         return False
+    raw = (text or "").strip()
     text = normalize(text)
     for item in [st.get("sending"), st.get("last_self_send"), *st.get("echoes", [])]:
         if not item or not (0 <= now-item["ts"] <= item.get("ttl", 15)):
             continue
+        if item.get("sticker") and sticker_preview(raw):
+            return True
         sent = normalize(item["content"])
         lines = item["content"].splitlines()
         first_line = normalize(lines[0]) if len(lines)>1 else ""
@@ -186,7 +202,8 @@ def observe(st, chat, role, row, now, actor="Muse", participation_groups=None):
                 st["flag_consumed"] = False
         return
     group = role == "group"
-    parts = re.split("[:：]", row["preview"], 1) if group else [row["preview"]]
+    parts = (re.split("[:：]", row["preview"], 1)
+             if group and not sticker_preview(row["preview"]) else [row["preview"]])
     who = parts[0].strip() if len(parts)==2 else ""
     text = parts[-1].strip()
     if (not who or who == actor) and echo(st, text, delta, now):

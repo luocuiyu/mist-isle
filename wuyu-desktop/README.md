@@ -132,6 +132,38 @@ python3 -B service/poll_loop.py
 
 完成前台检查后，按 [Hook 接入指南](HOOK.md) 让云端宿主串行调用轮询。手动扫描已发出的事件不会自动重放，联调时请发新消息。
 
+### 搜索和发送微信原生表情包
+
+请使用新版源码，旧版 `kernel-2026.12.27` 发布包不含此工具。Ubuntu 还需安装 `sudo apt install python3-pil gir1.2-gtk-3.0`。工具使用微信自己的表情搜索，提供编号预览图，不含图像识别服务。只用简短关键词（1 至 24 个字符），避免把聊天原文或个人隐私交给微信搜索。
+
+先试搜。命令会打开名单内的目标会话，不会发消息。省略 `--fp` 时只可预览，返回 `sendable=false`。
+
+```bash
+python3 -B adapter/listener.py search-sticker '测试' '收到'
+```
+
+正式回复时，将本次 WAKE 事件的 `trigger.fp` 原样传给两条命令。搜索完成后会释放界面锁，供其他会话使用。
+
+```bash
+python3 -B adapter/listener.py search-sticker '测试' '收到' --fp "$fp" --limit 10 --inline
+```
+
+查看 JSON 中 `preview_path` 指向的 VM 本地 PNG。云端模型无法直接读取 VM 文件时，加 `--inline` 可从 `preview_data_url` 获取同一张图。`--limit` 可取 1 至 15，默认 10。按图上编号找到 `results` 中对应的 `index`，将该项的完整 `id` 赋给 `choice`，再发送一次。
+
+```bash
+python3 -B adapter/listener.py send-sticker '测试' "$choice" --fp "$fp"
+```
+
+候选仅限原会话和原事件，最长有效 90 秒，事件过期时同时失效。预览和候选记录存入 `service/state/stickers/`，后续搜索会清理旧缓存。发送时工具重新获取界面锁并核对图片。微信可能重新排列结果，工具会在最多 15 个可见位置找回同一张图。匹配含糊、动画变化过大或窗口切换时可能拒绝发送。只有确认尚未点击且原事件仍有效时才可改用文字。点击后结果不明时禁止重发。`ok` 和 `completed` 均为 `true` 表示发送成功且已回写，无需再调 `--complete`。
+
+AI 宿主可选用 [sticker.py](examples/sticker.py)。将它复制到宿主的 `~/hooks/scripts/` 后，在宿主依次使用以下两个命令。先用看图工具打开第一步返回的本地 `preview_path`，按图上的编号选择对应的 `id`，然后执行第二步。不要再运行上面的 VM 发送命令。宿主脚本优先使用现有 `~/workspace/wuyu-service/vm_ssh.sh`，也支持 SSH 别名 `wuyu-vm`。每步只需一次 SSH，图片保存在宿主 `~/.cache/wuyu-stickers/`，后续搜索会清理超过 90 秒的预览。
+
+```bash
+python3 -B ~/hooks/scripts/sticker.py search '测试' '收到' --fp "$fp"
+# 看过预览后，给 choice 赋选中项的 id
+python3 -B ~/hooks/scripts/sticker.py send '测试' "$choice" --fp "$fp"
+```
+
 ## 升级、停止与回退
 
 1. 暂停旧 Hook，等正在发送的消息完成。把旧安装目录备份到仅本人可读的位置。

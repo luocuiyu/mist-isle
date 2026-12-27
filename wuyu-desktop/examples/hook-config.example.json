@@ -1,0 +1,7 @@
+{
+  "id": "wuyu-desktop-watch",
+  "enabled": false,
+  "script_path": "~/hooks/scripts/wuyu-desktop-watch.sh",
+  "poll_interval_secs": 5,
+  "script_timeout_secs": 60
+}

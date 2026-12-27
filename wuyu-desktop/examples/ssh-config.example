@@ -1,0 +1,10 @@
+Host wuyu-vm
+    HostName vm.example.invalid
+    User desktop-user
+    IdentityFile ~/.ssh/id_ed25519
+    IdentitiesOnly yes
+    BatchMode yes
+    ConnectTimeout 5
+    ControlMaster auto
+    ControlPath ~/.ssh/wuyu-%C
+    ControlPersist 120

@@ -1,0 +1,10 @@
+{
+  "account": "Muse",
+  "owner": "",
+  "roles": {},
+  "groups": {
+    "测试": "group"
+  },
+  "verify_group": "测试",
+  "verify_members": 3
+}

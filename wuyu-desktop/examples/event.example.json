@@ -1,0 +1,39 @@
+{
+  "events": [
+    {
+      "chat": "测试",
+      "role": "group",
+      "preview": "小明: @Muse 你好",
+      "unread": 1,
+      "tagged": true,
+      "trigger": {
+        "text": "@Muse 你好",
+        "fp": "0123456789abcdef0123456789abcdef",
+        "sender": "小明",
+        "source": "A",
+        "ts": 1800000000,
+        "priority": 9
+      },
+      "sender": "小明",
+      "priority": 9,
+      "channel": "A",
+      "context_source": "preview",
+      "context_msgs": [
+        "小明: @Muse 你好"
+      ],
+      "questions": [
+        {
+          "sender": "小明",
+          "text": "@Muse 你好"
+        }
+      ],
+      "latest_related_content": null,
+      "followup": null,
+      "reply_input": {
+        "action": "generate",
+        "body": "@Muse 你好"
+      },
+      "due_at": 1800000000.32
+    }
+  ]
+}

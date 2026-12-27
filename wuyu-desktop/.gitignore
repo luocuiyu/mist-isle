@@ -1,0 +1,15 @@
+/config.json
+/service/state/
+/backups/
+/.env*
+*.log
+*.jsonl
+*.tmp
+*.bak*
+*.wav
+*.mp3
+*.zip
+*.key
+*.pem
+id_ed25519*
+id_rsa*

@@ -1,0 +1,156 @@
+"""Versioned Muse delivery. Keeps old Hook syntax for a single unambiguous event."""
+import json
+import time
+
+from dispatch import (transaction, ui_lock, normalize, observe, expire, log,
+                      MAX_AGE, engine, cancel)
+import listener
+
+
+class Rejected(Exception):
+    pass
+
+
+def validate(st, role, fp, now, active=False):
+    p = st.get("pending",{})
+    if not p or p.get("role") != role or not p.get("issued") or st.get("muted"):
+        raise Rejected("no_current_event")
+    if now - p["created"] > MAX_AGE:
+        raise Rejected("expired")
+    if fp is not None and fp != p["event_id"]:
+        raise Rejected("superseded")
+    if fp is None and st.get("require_fp_until",0) > now:
+        raise Rejected("ambiguous: use --fp from the latest WAKE only; discard old reply")
+    if active:
+        if st.get("sending",{}).get("id") != p["event_id"]:
+            raise Rejected("claim_lost")
+    elif st.get("sending"):
+        raise Rejected("already_claimed")
+    return p["event_id"]
+
+
+def fresh(chat):
+    ok, snap, _ = listener.conversations([chat])
+    row = snap.chats.get(chat) if ok=="ok" and snap else None
+    if not row or row.preview is None:
+        raise Rejected("missing_or_ambiguous_chat")
+    return vars(row)
+
+
+def check_row(chat, fp, active=False):
+    # Commit any newer messages even when the current worker must abort.
+    start = time.time()
+    row = fresh(chat)
+    now = time.time()
+    with transaction() as (states,cfg,roles):
+        st = states.get(chat)
+        if not st or chat not in roles:
+            raise Rejected("not_allowed")
+        expire(st,now)
+        if st.get("scanned_at",0) <= start:
+            observe(st,chat,roles[chat],row,now,cfg.get("account","Muse"))
+        try:
+            result = validate(st,roles[chat],fp,now,active)
+        except Rejected as exc:
+            result = exc
+    if isinstance(result,Rejected):
+        raise result
+    return result
+
+
+def finish(chat, event_id, confirmed, reason):
+    now = time.time()
+    with transaction() as (states, cfg, roles):
+        st = states.get(chat,{})
+        sending = st.get("sending",{})
+        if sending.get("id") != event_id:
+            return
+        st.pop("sending")
+        current = st.get("pending",{}).get("event_id") == event_id
+        if confirmed:
+            text = sending["content"]
+            old = st.get("last_self_send")
+            if old:
+                st["echoes"] = (st.get("echoes",[])+[old])[-4:]
+            st["last_self_send"] = dict(ts=now, content=text)
+            st["cooldown_until"] = now + engine.COOLDOWN
+            st["receipts"] = (st.get("receipts",[])+[event_id])[-24:]
+            if current:
+                ctx = st.get("mention_ctx")
+                if ctx and ctx["trigger"]["fp"] == st["pending"]["trigger"]["fp"]:
+                    ctx["answered"] = True
+                st.pop("pending")
+        elif reason != "superseded":
+            # A click with no confirmation may still have delivered. Never auto-retry.
+            st["echoes"] = (st.get("echoes",[])+[dict(ts=now,content=sending["content"])])[-4:]
+            if current:
+                cancel(st,now,"unconfirmed")
+        log("delivery.jsonl",chat=chat, event_id=event_id, action=reason,
+            elapsed=round(now-sending["ts"],3), kept_newer=not current)
+
+
+def acknowledge(chat, text, fp):
+    # A late legacy --complete is an acknowledgement only. It must never convert
+    # an old worker's answer into a successful send for a new event.
+    with transaction() as (states,cfg,roles):
+        st = states.get(chat,{})
+        known = bool(fp and fp in st.get("receipts",[]))
+        return dict(ok=known, already_completed=known, pending_left=bool(st.get("pending")),
+                    status="confirmed" if known else "no_matching_receipt")
+
+
+def deliver(chat, payload, fp=None, kind="send", transport=None):
+    marker = {"send-image":"[图片]", "send-file":"[文件]", "voice":"[语音]"}.get(kind,payload)
+    event_id = None
+    started = False
+    try:
+        if not payload.strip():
+            raise Rejected("empty_payload")
+        with transaction() as (states,cfg,roles):
+            if chat not in roles:
+                raise Rejected("not_allowed")
+            event_id = validate(states.get(chat,{}),roles[chat],fp,time.time())
+        with ui_lock(4):
+            # The caller may have waited for another worker's desktop access.
+            check_row(chat,event_id)
+            with transaction() as (states,cfg,roles):
+                st = states.get(chat,{})
+                now = time.time()
+                validate(st,roles.get(chat),event_id,now)
+                st["sending"] = dict(id=event_id,content=marker,ts=now,
+                                     ttl=150 if kind=="voice" else 95)
+                log("delivery.jsonl",chat=chat,action="sending",event_id=event_id,
+                    age=round(now-st["pending"]["created"],3),kind=kind)
+            started = True
+            def guard():
+                check_row(chat,event_id,True)
+            if transport is not None:
+                ok, detail = transport(guard)
+            elif kind == "send":
+                ok, detail = listener.checked_text(chat,payload,guard)
+            elif kind == "voice":
+                from send_voice import send_voice
+                ok, detail = send_voice(chat,payload,guard)
+            else:
+                fn = {"send-image":listener.send_image,"send-file":listener.send_file}[kind]
+                ok, detail = fn(chat,payload,guard)
+            finish(chat,event_id,ok,"confirmed" if ok else "unconfirmed")
+            return dict(ok=ok, result=detail if ok else "unconfirmed; verify before retry",
+                        event_id=event_id, completed=ok)
+    except Exception as exc:
+        if started:
+            finish(chat,event_id,False,"superseded" if isinstance(exc,Rejected) else "unconfirmed")
+        reason = str(exc) if isinstance(exc,Rejected) else type(exc).__name__
+        log("delivery.jsonl",chat=chat if event_id else None,event_id=event_id,
+            action="refused",reason=reason)
+        return dict(ok=False, result=reason, event_id=event_id, completed=False)
+
+
+def cli(chat,payload,args,kind):
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--fp")
+    opts = ap.parse_args(args)
+    reply = deliver(chat,payload,opts.fp,kind)
+    print(json.dumps(reply,ensure_ascii=False))
+    return 0 if reply["ok"] else 1

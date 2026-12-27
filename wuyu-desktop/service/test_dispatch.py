@@ -1,0 +1,285 @@
+"""Isolated integration tests. No real desktop, SSH, Hook, credential or message."""
+import json
+import os
+import time
+import tempfile
+import unittest
+import threading
+from pathlib import Path
+from unittest.mock import patch
+import dispatch as d
+import delivery as sender
+import poll
+
+
+def row(text, n=0, tag=False):
+    return dict(preview=text,unread=n,tagged=tag)
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.roles = {"me":"owner", "g":"group", "b":"group"}
+        (self.home/"cfg").write_text(json.dumps(dict(account="Muse",roles=self.roles)))
+        p=patch.multiple(d,STATE=self.home,CFG=self.home/"cfg",UI=str(self.home/"ui"))
+        p.start()
+        self.addCleanup(p.stop)
+        p=patch.object(poll,"STATE",self.home)
+        p.start()
+        self.addCleanup(p.stop)
+        self.rows = {c:row("baseline") for c in self.roles}
+        p=patch.object(sender,"fresh",side_effect=lambda c:self.rows[c])
+        p.start()
+        self.addCleanup(p.stop)
+        self.now = time.time()-5
+        self.run_once()
+
+    def run_once(self):
+        with d.transaction() as (states, cfg, roles):
+            for c,r in self.rows.items():
+                d.observe(states.setdefault(c,{}), c, roles[c], r, self.now)
+            return d.ready(states, roles, self.now, self.rows)
+
+    def advance(self, dt=.5):
+        self.now += dt
+        return self.run_once()
+
+    def ask(self,chat="me",msg="hello"):
+        self.rows[chat]=row(msg,1)
+        self.advance(.1)
+        return self.advance()[0]["trigger"]["fp"]
+
+    def st(self,c="me"):
+        return d.load("engine_state.json",{})[c]
+
+    def send(self,fp=None,transport=None,chat="me"):
+        def ok(guard):
+            guard()
+            return True,"sent"
+        return sender.deliver(chat,"my answer",fp,transport=transport or ok)
+
+    def test_simultaneous(self):
+        self.rows.update(me=row("hi",1),g=row("甲: @Muse 测试",1,True),
+                         b=row("乙: @Muse 好",1,True))
+        self.assertFalse(self.advance())
+        batch=self.advance()
+        self.assertEqual(len(batch),3)
+        self.assertEqual(batch[0]["chat"],"me")
+        self.assertFalse(self.advance())
+
+    def test_concurrent_senders(self):
+        for n in range(10):
+            self.rows["g"]=row(f"{n%2}: @Muse {n}",n+1,True)
+            self.assertFalse(self.advance(.08))
+        e=self.advance()[0]
+        self.assertEqual({q["text"] for q in e["questions"]},{"@Muse 8","@Muse 9"})
+
+    def test_bounded_coalescing(self):
+        issued=[]
+        for n in range(40):
+            self.rows["me"]=row(str(n))
+            issued.extend(self.advance(.05))
+        self.assertEqual(len(issued),1)
+        self.assertEqual(self.advance()[0]["trigger"]["text"],"39")
+
+    def test_same_text_unread_rise(self):
+        a=self.ask()
+        self.rows["me"]=row("hello",2)
+        self.advance(.1)
+        self.assertNotEqual(a,self.advance()[0]["trigger"]["fp"])
+
+    def test_unread_drop_no_duplicate(self):
+        self.ask()
+        self.rows["me"]=row("hello")
+        self.assertFalse(self.advance())
+
+    def test_live_window_message(self):
+        self.ask()
+        self.rows["me"]=row("second",0)
+        self.advance()
+        self.assertEqual(self.advance()[0]["trigger"]["text"],"second")
+
+    def test_normal_legacy_hook(self):
+        fp=self.ask()
+        self.assertTrue(self.send()["ok"])
+        self.assertTrue(sender.acknowledge("me","my answer",fp)["ok"])
+        self.assertNotIn("pending",self.st())
+
+    def test_echo_in_flight(self):
+        fp=self.ask()
+        def transport(guard):
+            guard()
+            self.rows["me"]=row("my answer")
+            self.now=time.time()
+            self.assertFalse(self.run_once())
+            self.assertEqual(self.st()["pending"]["event_id"],fp)
+            return True,"ok"
+        self.assertTrue(self.send(fp,transport)["ok"])
+        self.assertFalse(self.advance(61))
+
+    def test_echo_normalization(self):
+        fp=self.ask()
+        self.assertTrue(self.send(fp)["ok"])
+        self.now=time.time()
+        self.rows["me"]=row("my　answer")
+        self.advance(4)
+        self.assertNotIn("pending",self.st())
+        self.rows["me"]=row("my answer",2)
+        self.advance(.1)
+        self.assertTrue(self.advance())
+
+    def test_racing_workers(self):
+        fp=self.ask()
+        entered,release=threading.Event(),threading.Event()
+        sent=[]
+        def slow(guard):
+            guard()
+            entered.set()
+            release.wait(2)
+            sent.append(1)
+            return True,"ok"
+        t=threading.Thread(target=lambda:self.send(fp,slow))
+        t.start()
+        try:
+            self.assertTrue(entered.wait(1))
+            self.assertFalse(self.send(fp)["ok"])
+            self.rows["g"]=row("乙: @Muse 在吗",1,True)
+            self.advance()
+            self.assertEqual(self.advance()[0]["chat"],"g")
+        finally:
+            release.set()
+            t.join()
+        self.assertEqual(sent,[1])
+        self.assertFalse(self.send(fp)["ok"])
+
+    def test_guard_after_navigation(self):
+        fp=self.ask()
+        def change(guard):
+            self.rows["me"]=row("new",2)
+            guard()
+            raise AssertionError("stale send")
+        self.assertFalse(self.send(fp,change)["ok"])
+        self.assertEqual(self.st()["pending"]["trigger"]["text"],"new")
+
+    def test_new_message_during_send(self):
+        fp=self.ask()
+        def slow(guard):
+            self.rows["me"]=row("new",2)
+            self.advance()
+            return True,"ok"
+        self.assertTrue(self.send(fp,slow)["ok"])
+        self.assertTrue(sender.acknowledge("me","my answer",fp)["pending_left"])
+        self.assertEqual(self.advance()[0]["trigger"]["text"],"new")
+
+    def test_followup_version(self):
+        fp=self.ask("g","甲: @Muse 问题")
+        self.rows["g"]=row("甲: 回答我",2)
+        self.advance()
+        event=self.advance()[0]
+        self.assertEqual(event["latest_related_content"],"回答我")
+        self.assertNotEqual(event["trigger"]["fp"],fp)
+        self.assertFalse(self.send(fp,chat="g")["ok"])
+        self.assertFalse(self.send(chat="g")["ok"])
+        self.assertTrue(sender.acknowledge("g","a",fp)["pending_left"])
+        self.assertTrue(self.send(event["trigger"]["fp"],chat="g")["ok"])
+
+    def test_mute_cancels(self):
+        fp=self.ask("g","甲: @Muse 问题")
+        self.rows["g"]=row("甲: 不要回复")
+        self.advance()
+        self.assertFalse(self.send(fp,chat="g")["ok"])
+
+    def test_drift(self):
+        fp=self.ask("g","甲: @Muse 问题")
+        for i in range(6):
+            self.rows["g"]=row("乙: "+str(i))
+            self.advance(.2)
+        self.assertNotIn("pending",self.st("g"))
+        self.assertFalse(self.send(fp,chat="g")["ok"])
+
+    def test_recovery(self):
+        self.rows["g"]=row("乙: 结尾",2,True)
+        self.advance(.2)
+        with d.transaction() as (states,_,roles):
+            st=states["g"]
+            d.recover(st,"g",st["recovery"],["@Muse 出题","结尾"],self.now)
+        self.assertEqual(self.advance()[0]["channel"],"B")
+
+    def test_delayed_read(self):
+        self.rows["g"]=row("乙: 结尾",2,True)
+        self.advance()
+        job=self.st("g")["recovery"]
+        fp=self.ask("g","甲: @Muse 新消息")
+        with d.transaction() as (states,_,roles):
+            d.recover(states["g"],"g",job,["@Muse 旧","结尾"],self.now)
+        self.assertEqual(self.st("g")["pending"]["event_id"],fp)
+
+    def test_unconfirmed_never_auto_retries(self):
+        fp=self.ask()
+        self.assertFalse(self.send(fp,lambda g:(False,"unknown"))["ok"])
+        self.assertFalse(self.send(fp)["ok"])
+        self.assertFalse(self.advance(3))
+
+    def test_timeout(self):
+        fp=self.ask()
+        self.advance(125)
+        self.assertFalse(self.send(fp)["ok"])
+
+    def test_outside_list(self):
+        with patch.object(poll,"sample",return_value={"outside":row("private")}):
+            poll.tick()
+        self.assertNotIn("outside",d.load("snapshot.json",{}))
+        self.assertFalse(self.send(chat="outside")["ok"])
+
+    def test_ui_busy_does_not_hold_state(self):
+        with d.lock(d.UI,0):
+            self.assertTrue(self.ask("g","甲: @Muse 问题"))
+
+    def test_repeat_after_reload(self):
+        fp=self.ask()
+        self.assertFalse(self.advance(4))
+        self.assertEqual(self.st()["pending"]["event_id"],fp)
+
+    def test_fast_reply_still_allows_one_followup(self):
+        fp=self.ask("g","甲: @Muse 在吗")
+        self.assertTrue(self.send(fp,chat="g")["ok"])
+        self.rows["g"]=row("乙: 回答我",2)
+        self.advance()
+        self.assertNotIn("pending",self.st("g"))
+        self.rows["g"]=row("甲: 回答我",3)
+        self.advance()
+        self.assertEqual(self.advance()[0]["latest_related_content"],"回答我")
+        self.assertTrue(self.send(chat="g")["ok"])
+        self.rows["g"]=row("甲: 还在吗",4)
+        self.advance()
+        self.assertFalse(self.advance())
+
+    def test_expansion_recovers_buried_mention(self):
+        self.rows["g"]=row("乙: 9",11,True)
+        self.advance()
+        with d.transaction() as (states,_,roles):
+            st=states["g"]
+            d.recover(st,"g",st["recovery"],["@Muse 早"]+list(map(str,range(10))),self.now)
+        self.assertEqual(self.advance()[0]["trigger"]["text"],"@Muse 早")
+
+    def test_multiline_echo(self):
+        state={"last_self_send":dict(ts=self.now,content="第一行回复内容\n第二行回复内容")}
+        self.assertTrue(d.echo(state,"第一行回复内容",0,self.now+4))
+        self.assertFalse(d.echo(state,"第一行回复内容",1,self.now+4))
+
+    def test_outdated_fulltext_after_six_chats(self):
+        self.rows["g"]=row("乙: 短句",2,True)
+        self.advance()
+        job=self.st("g")["recovery"]
+        for i in range(6):
+            self.rows["g"]=row("乙: "+str(i),i+3,True)
+            self.advance(.2)
+        with d.transaction() as (states,_,roles):
+            d.recover(states["g"],"g",job,["@Muse 迟到","短句"],self.now)
+        self.assertNotIn("pending",self.st("g"))
+
+
+if __name__=="__main__":
+    unittest.main(verbosity=2)

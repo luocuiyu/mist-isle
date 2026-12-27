@@ -1,66 +1,48 @@
 # 雾屿 · Mist Isle
 
-Linux 桌面微信与 QQ 消息控制台。沿用蓝鲸图标与原有消息引擎，用独立的用户目录、服务和控制台管理会话、模型、长期记忆及更新。
+**让云端 AI 接管 Linux 桌面微信。** 雾屿在已登录的微信窗口中读取新消息，判断哪些消息需要回复，再把事件交给 Muse 或其他 AI 宿主。AI 生成回答后，雾屿核对会话和消息版本，操作微信发送，并过滤自己的发送回声。
 
-[下载最新版本](https://github.com/luocuiyu/mist-isle/releases/latest) · [反馈问题](https://github.com/luocuiyu/mist-isle/issues)
+[下载微信内核 ZIP](https://github.com/luocuiyu/mist-isle/releases/download/kernel-2026.12.27/wuyu-kernel-2026.12.27.zip) · [安装与使用](wuyu-desktop/README.md) · [接入 Muse](wuyu-desktop/HOOK.md) · [更新说明](https://github.com/luocuiyu/mist-isle/releases/tag/kernel-2026.12.27) · [反馈问题](https://github.com/luocuiyu/mist-isle/issues)
 
-![雾屿 Linux 工作概览](docs/overview.png)
+## 工作方式
 
-## 安装
-
-适用于有图形会话、systemd 用户服务和 WebKitGTK 4.1 的 Ubuntu 24.04。下载 Release 的 .deb，在文件所在目录运行以下命令，APT 会安装系统依赖。
-
-```bash
-sudo apt install ./mist-isle_0.5.1_all.deb
-mist-isle
+```mermaid
+flowchart LR
+    A["Linux 桌面微信"] -->|会话预览| B["雾屿内核"]
+    B -->|需要回复时发出 WAKE| C["Muse Hook"]
+    C --> D["云端 AI 生成回复"]
+    D -->|回复正文和事件版本| B
+    B -->|核对会话后发送| A
 ```
 
-使用普通桌面用户打开雾屿。无需 OpenMausBot、FishDesk、旧登录服务或导入原机器的数据。首次运行默认关闭消息通道，安装不会登录账号、发送消息、覆盖旧配置或启用自动回复。
+没有新事件时，轮询返回 `SILENT`。桌面端无需安装本地大模型。下载包包含 Python 源码、点击组件、配置示例、Hook 模板和测试，不包含微信客户端、模型、登录会话或私人凭证。
 
-## 首次接入
+## 新版解决了什么
 
-1. 在「模型与人设」填写 OpenAI 兼容接口的基础地址和模型名称。默认地址指向本机，模型本身需另行提供。测试按钮只发送一条测试提示。启用云端模型后，授权会话的内容会传给所选服务。
-2. 打开「通道连接」。向导检测系统客户端和已有的用户级客户端。缺少客户端时，点击下载，雾屿从腾讯官方地址获取适合 amd64 或 arm64 的 deb，检查包名与架构后打开系统安装器。授权安装并扫码登录。没有图形包安装器时，可用 apt 安装下载目录中的文件。若下载或校验失败（包括 QQ 下载站返回 403），向导将打开官方页面。也可以通过「本地安装包」选择从官网下载的 deb。雾屿检查包名、架构和解包结果，无法验证本地文件的来源。请只使用官方渠道获取 [微信](https://linux.weixin.qq.com/) 或 [QQ](https://im.qq.com/linuxqq/index.shtml)。
-3. 启用所需通道并保存。在「会话管理」添加允许的对象。每个通道只能设置一位主人。普通群仅在提及时响应，自由群按模型判断参与。
-4. 停止其他自动回复程序，再在「工作概览」启动。勾选登录时启动可在下次登录时自动运行。关闭窗口不停止消息服务。使用「服务日志」检查连接。
-5. 先使用自己的测试会话验证收发。微信发送结果不确定时请在手机核对。重发必须手动确认。
+| 场景 | 处理方式 |
+| --- | --- |
+| 多个会话同时来消息 | 每个会话独立记录待回复项。明确的 @ 和私聊可以先唤醒，慢速全文补读在另一个进程完成。 |
+| 群里多人连续追问 | 合并短时间的消息，保留最近提问者。原提问人 15 秒内追问一次，可接续原问题。 |
+| AI 还在生成，问题已经更新 | 发送前再次读取当前状态并检查事件版本。过期、已被替换或话题已经推进的回复会被拦截。 |
+| 微信把自己的回复显示成新消息 | 在发送前登记意图，确认发送后立即回写，避免回声重复唤醒。 |
 
-### 通道边界
+## 从哪里开始
 
-- **微信桌面直连（实验）** 使用中文 Linux 微信的 AT-SPI 和 X11 / XWayland 接口。请通过向导打开微信，保持唯一备注、会话列表和窗口可见，建议将目标置顶。只处理启动后列表预览变化且能核对方向和正文的最新文本。启动时跳过旧消息。重复相同内容、长文本、密集消息、被遮挡的窗口或不同客户端布局可能漏读，群聊仅按填写的昵称匹配提及。发送可能切换前台窗口。屏幕边缘采样只在内存中判断方向。桌面回显不代表对方已读。
-- **微信兼容桥接** 可选用本机的 weagent 与 ui_bridge 接口。需要有效的读取和发送令牌、真实会话 ID 及已配置好的桥接环境。已有路由需在桥接端维护。
-- **QQ** 需要可用的 OneBot 11 正向 WebSocket（默认 `ws://127.0.0.1:3001`）。客户端和网关是独立组件。仅安装 QQ 客户端不提供 OneBot。雾屿不修改 QQ 客户端。使用本机的访问令牌，不向公网开放端口。在线状态依据最近 90 秒的在线心跳或已接受的入站消息。群内引用只匹配本次运行中该群最近由雾屿发出的消息。
-- 安装包不含腾讯客户端、账号、第三方网关、私有模型或 Linux 任务执行器。
+1. 准备有图形桌面的 Linux 环境。推荐中文 Linux 微信、X11 和 Python 3.10 或更高版本。实测环境为 Ubuntu 22.04、微信 4.1.13.29。
+2. 下载并解压 [完整内核包](https://github.com/luocuiyu/mist-isle/releases/download/kernel-2026.12.27/wuyu-kernel-2026.12.27.zip)。进入 `wuyu-desktop/`，按[快速开始](wuyu-desktop/README.md)安装依赖，填写唯一的测试群名。
+3. 先运行只记录、不发送的验证模式。确认只看到预期会话后，再按 [Hook 接入指南](wuyu-desktop/HOOK.md)连接云端 AI。
+4. 升级已有实例时保留 `config.json` 和 `service/state/`。同步更新发送命令，传入当前事件的 `trigger.fp`。
 
-### 接入已有的 NapCat
+> **使用前请确认授权。** 本项目通过桌面辅助功能操作微信，可能切换前台窗口。请先用测试账号和专用群验证。启用云端处理后，所选会话的消息会传给 AI 宿主。不要公开个人配置、SSH 密钥、消息日志或状态目录。
 
-1. 在网关启用一个监听 `127.0.0.1` 的正向 WebSocket 服务，设置访问令牌，使用数组格式事件和在线心跳。
-2. 停止雾屿消息服务。在「通道连接」中选择「导入网关配置」，选取可信的 `onebot11.json`。同目录的 `webui.json` 如果指向 `127.0.0.1` 的 6099 端口，也会导入扫码所需的 WebUI 令牌。导入只更新雾屿的本地设置。也可手动填写并保存。
-3. 启动本机 NapCat 后点击「扫码登录 QQ」，或运行 `mist-isle qq-login`。用手机 QQ 确认登录。二维码仅在内存中生成，90 秒后隐藏，可手动刷新。其他 OneBot 网关请在对应客户端登录。
-4. 勾选启用 QQ 并保存，添加允许的 QQ 号或群号，启动消息服务后检查连接状态。向自己的测试账号发送 `/ping` 可验证自动回复 `pong`。
+## 代码和文档
 
-## 数据与升级
+| 目录 | 内容 |
+| --- | --- |
+| [service/](wuyu-desktop/service) | 消息判定、轮询、并发调度、版本校验和发送回写 |
+| [adapter/](wuyu-desktop/adapter) | 微信窗口读写、UI 锁、文字与媒体操作 |
+| [kernel/](wuyu-desktop/kernel) | Linux 点击组件 `wuyu-wxcal` 0.5.17，完整 ZIP 已包含 |
+| [examples/](wuyu-desktop/examples) | SSH 配置、Hook 脚本、事件示例、回复工具 |
+| [运行原理和排障](wuyu-desktop/OPERATIONS.md) | 延迟拆分、状态文件、常见错误、测试和限制 |
 
-用户数据位于 `$XDG_DATA_HOME/mist-isle`，默认 `~/.local/share/mist-isle`。配置文件包含明文令牌，权限为 0600，请勿上传。长期记忆和投递记录存储在本机。控制端口仅监听 127.0.0.1:18732，使用随机令牌。旧版资料不会自动迁移。
-
-控制台启动时和运行期间每六小时检查一次稳定版。可在「版本更新」关闭自动检查和下载，或手动检查。下载包须通过内置公钥的 Ed25519 验签及包名、版本、架构检查。用户确认并通过系统授权后，安装助手重新验证独立副本，再运行 APT。更新可保留配置。安装失败可从 Releases 下载上一版本手动回退。
-
-```bash
-mist-isle --version
-mist-isle status
-mist-isle probe
-mist-isle check-update
-systemctl --user status mist-isle
-systemctl --user disable --now mist-isle
-sudo apt remove mist-isle
-```
-
-## 开发
-
-```bash
-python3 -m unittest discover -s tests
-bash packaging/build.sh
-python3 -m mist_isle gui
-```
-
-测试使用模拟消息与模型，无需真实聊天账号。请使用安装了 deb 所列依赖的 Linux 系统运行测试。发布需附带同名 .deb.sig 签名文件，使用对应 Ed25519 私钥对完整 deb 原始字节签名。签名私钥不随仓库分发。
+本仓库当前维护微信收发内核。原桌面控制台及 QQ 模块已停止发布。请使用上面的完整 ZIP，单独安装点击组件无法启用 AI 回复。

@@ -184,6 +184,7 @@ def version(st, now, previous, role, observed=None):
     p["message_time_bound"] = now if observed is None else observed
     p["behind"] = 0
     p.pop("issued", None)
+    p.pop("slow_logged", None)
     if previous.get("issued"):
         st["require_fp_until"] = now + MAX_AGE
         p["supersedes"] = previous.get("event_id")
@@ -232,6 +233,12 @@ def observe(st, chat, role, row, now, actor="Muse", participation_groups=None):
         log("delivery.jsonl",chat=chat,action="stale_preview")
         return
     st["previews"] = (st.get("previews", []) + [raw])[-15:]
+    if group:
+        # Any intervening message makes an autonomous acknowledgement unsafe.
+        # Keep the actual question available to its own worker.
+        for item in turns.all_pending(st):
+            if item.pop("ping",False):
+                item["ping_moved"] = True
     if not group:
         if not changed or not text:
             return
@@ -314,6 +321,9 @@ def observe(st, chat, role, row, now, actor="Muse", participation_groups=None):
     p = st["pending"]
     p["chat"] = chat
     version(st,now,previous or {},role,observed)
+    p["reply_mode"] = turns.reply_mode(p,role)
+    if p["reply_mode"]=="ping" and delta in (0,1) and not previous and not st.get("waiting"):
+        p["ping"] = True
     if group and (turns.bare(text) or text in engine.IMAGE):
         p["due_at"]=min(now+1.4,p["burst_at"]+2.5)
     if p.get("supersedes"):
@@ -324,6 +334,8 @@ def observe(st, chat, role, row, now, actor="Muse", participation_groups=None):
 
 
 def lifetime(p):
+    if p.get("ping_moved") and p.get("reply_mode")=="ping":
+        return 30
     return 20 if p.get("channel") == "ambient" else MAX_AGE
 
 
@@ -336,6 +348,12 @@ def expire(st, now):
     for p in turns.all_pending(st):
         if now>=deadline(p):
             cancel(st,now,"expired",p)
+        elif (p.get("issued") and now-p["issued"]>=20 and not p.get("slow_logged")
+              and st.get("sending",{}).get("id")!=p.get("event_id")):
+            p["slow_logged"]=True
+            log("delivery.jsonl",chat=p.get("chat"),event_id=p["event_id"],
+                action="waiting_for_send",since_issue=round(now-p["issued"],3),
+                remaining=round(deadline(p)-now,3))
     if now - st.get("recovery", {}).get("ts", now) > 25:
         st.pop("recovery", None)
     inflight = st.get("sending")
@@ -375,7 +393,12 @@ def event(chat, st, role, p=None):
             "有 reply_target 时内核只在首条原生@，正文不用写@。多条一次传，第二条起用 --then 参数。"
             "文字 listener.py send，表情按 sticker_mode 用 sticker.py。各命令带原 chat 和 --fp，"
             "过期就停，只有 completed=true 才算回复成功。")
-    data = dict(chat=chat,role=role,**st["snapshot"],trigger=t,sender=sender,
+    mode = p.get("reply_mode","normal")
+    if mode in ("ping","greeting"):
+        hint = ("若为最新全文且没有补问，直接回一句自然短话，一次调用 reply.py --send。"
+                "无需查记忆、查队列、搜表情或汇报步骤。原 chat 和 trigger.fp 必须保留，"
+                "内核负责@。若已答或过期就结束，禁止重发。")
+    data = dict(chat=chat,role=role,reply_mode=mode,**st["snapshot"],trigger=t,sender=sender,
                 thread_id=p.get("thread_id"),thread_msgs=items,reply_target=target,
                 chat_memory=memory,sticker_mode=p["sticker_mode"],questions=questions,
                 latest_related_content=latest,priority=p["priority"],channel=p["channel"],
@@ -390,7 +413,8 @@ def event(chat, st, role, p=None):
 
 
 def rank(e):
-    return (-e["priority"], not bool(e.get("supersedes")), e["due_at"])
+    return (-e["priority"], not bool(e.get("supersedes")),
+            e.get("reply_mode","normal")=="normal", e["due_at"])
 
 
 def ready(states, roles, now, visible):

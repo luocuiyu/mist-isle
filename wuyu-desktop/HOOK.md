@@ -25,7 +25,7 @@ ssh wuyu-vm 'cd ~/wuyu-desktop && test -r config.json && python3 --version'
 
 ## 2. 配置轮询
 
-- 将 [Hook 脚本](examples/wuyu-desktop-watch.sh)、[记忆同步工具](examples/muse_persona.py) 和 [回复工具](examples/reply.py) 放到宿主的 `~/hooks/scripts/`。用运行 Muse 的同一用户操作，确认 `$HOME` 指向主聊天实际使用的记忆目录。升级前备份原 Hook 和记忆文件。Hook 优先使用已有的可执行 `~/workspace/wuyu-service/vm_ssh.sh`，否则使用 SSH 别名 `wuyu-vm`。示例回复工具仍需配置该别名。
+- 将 [Hook 脚本](examples/wuyu-desktop-watch.sh)、[记忆同步工具](examples/muse_persona.py) 和 [回复工具](examples/reply.py) 放到宿主的 `~/hooks/scripts/`。用运行 Muse 的同一用户操作，确认 `$HOME` 指向主聊天实际使用的记忆目录。升级前备份原 Hook 和记忆文件。Hook、回复和表情工具都优先使用可执行的 `~/workspace/wuyu-service/vm_ssh.sh`，否则使用 SSH 别名 `wuyu-vm`。脚本必须把整条远程命令作为一个参数传给 SSH，并保留退出码。
 - 在 Muse 主机执行 `chmod 700 ~/hooks/scripts/wuyu-desktop-watch.sh`，然后执行 `bash ~/hooks/scripts/wuyu-desktop-watch.sh --sync-only`。看到 `Muse memory verified` 和当前版本后再启用轮询。这一步只同步和核对文件，不读取聊天记录、不发送微信消息。
 - 按 [调度示例](examples/hook-config.example.json) 在平台创建一条串行 Hook。先保持关闭。建议轮询间隔 5 秒，脚本超时 60 秒。模板内的远端命令最长 52 秒，VM 轮询约 49 秒，检测到事件即提前返回。平台是否等待上一轮结束取决于宿主实现，请勿并发创建多条相同 Hook。
 - 配置下方处理规则，并限定 AI 只可访问授权会话。开启后用专用测试群中的一条新消息验证。无消息时脚本不主动调用模型。
@@ -44,6 +44,20 @@ Hook 用 Python 3.10+ 回读 `~/memory/topics/wuyu.md` 中的微信设定全文�
 `WAKE new_messages` 后面是数组。脚本把它包装成 `{"events":[...]}` 并触发 `wuyu_new_messages`。每个事件都有独立会话名、提问、优先级和一次性回复版本。登录异常走 `wuyu_login_abnormal`，应向管理员提醒一次，并等待人工恢复。
 
 ### 可供 Worker 使用的处理规则
+
+**优先处理短聊。** 将下面这段加到正式 Worker 提示词中，保留现有权限和发送约束。
+
+```text
+按原优先级处理，同级先答简短问题。reply_mode=ping 是单独点名，greeting 是简短问候，normal 按原流程。
+已带新鲜 fulltext 时复用当前上下文和本批同版设定。看 thread_msgs 和 latest_related_content，别将旁人插话当作提问。
+没有补问的点名或问候，用一句自然短话直接回复。无需查队列、查日志、重载记忆、搜索表情、汇报进度或再派任务。
+普通短聊能直接回答也走同一路径。只有预览且确实需要全文时按规则补读一次。不要为计时增加模型工具调用。
+文字只调用一次 python3 -B ~/hooks/scripts/reply.py --send，标准输入传 JSON，包含原 chat、原 trigger.fp 对应的 fp 和 reply 正文。
+群聊正文不要手填 @。过期、已接管、已处理、已被替代、发送结果不明时结束本次，不补发、不换 fp、不另调 --complete。
+只有 ok 与 completed 均为 true 才确认自己的发送成功。群里只聊天。不要为了速度越过会话权限和安全检查。
+```
+
+需要定位耗时时，按 [分段计时](OPERATIONS.md#分段计时) 对照两端的同一 fp。若平台有独立的 Worker 启动回调，可在该回调把 `{"fp":"当前事件的32位指纹"}` 通过标准输入交给 `python3 -B ~/hooks/scripts/reply.py --started`。没有这个回调就省略，不能把发出唤醒的时间记成 Worker 开始时间。
 
 微信语气、互动习惯和记忆边界由虚拟机上的 [WECHAT_PERSONA.md](WECHAT_PERSONA.md) 统一提供。首次收到 `events[0].wechat_persona.prompt` 后先阅读，按它处理本批次所有微信会话，仅在微信范围内沿用。Hook 负责同步和回读，Worker 无需执行 `--ack` 或写入主记忆。不要把加载信息发到微信。
 

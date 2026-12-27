@@ -3,6 +3,7 @@
   "owner": "",
   "roles": {},
   "participation_groups": [],
+  "quick_ack_groups": [],
   "groups": {
     "测试": "group"
   },

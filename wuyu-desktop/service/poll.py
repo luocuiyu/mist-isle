@@ -16,6 +16,7 @@ import turns
 from dispatch import deadline
 
 _CHILD = None
+_ACK_CHILD = None
 
 
 def sample(names):
@@ -74,7 +75,30 @@ def launch():
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def tick():
+def launch_ack(fp):
+    """Detached from the SSH stdout and the polling process's desktop locks."""
+    global _ACK_CHILD
+    _ACK_CHILD = subprocess.Popen(
+        ["timeout","-k","2","12",sys.executable,"-B",str(Path(__file__).resolve()),
+         "--ack-ping",fp],start_new_session=True, stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+
+
+def ack_ping(fp):
+    from delivery import deliver
+    with transaction() as (states,cfg,roles):
+        for chat,st in states.items():
+            if roles.get(chat)!="group" or not isinstance(st,dict):
+                continue
+            p = st.get("pending") or {}
+            if p.get("event_id")==fp and p.get("ack_scheduled"):
+                break
+        else:
+            return
+    deliver(chat,"在呢",fp,quick=True)
+
+
+def tick(*, live=False):
     cfg, roles = config()
     start = time.time()
     try:
@@ -93,6 +117,8 @@ def tick():
         save("health.json", dict(fail_streak=0, alerted=False))
     now = time.time()
     events = []
+    ack = None
+    available = live and (_ACK_CHILD is None or _ACK_CHILD.poll() is not None)
     with transaction(.15) as (states, cfg, roles):
         for chat in (states.keys() | rows.keys()) & roles.keys():
             # Commit only a complete observation + decision for this chat.
@@ -102,6 +128,14 @@ def tick():
                     observe(st, chat, roles[chat], rows[chat], now, cfg.get("account","Muse"),
                             cfg.get("participation_groups"))
                 batch = ready({chat:st}, roles, now, rows)
+                p = st.get("pending") or {}
+                if live and batch and p.get("ping") and p.get("issued")==now:
+                    p["live_ping"] = True
+                if (available and ack is None and chat in rows and not batch and not st.get("sending")
+                        and p.get("live_ping") and not p.get("ack_scheduled")
+                        and turns.can_ack(st,p,cfg,chat,now)):
+                    p["ack_scheduled"] = now
+                    ack = p["event_id"]
             except Exception as exc:
                 log("delivery.jsonl",chat=chat,action="chat_error",reason=type(exc).__name__)
                 continue
@@ -109,6 +143,11 @@ def tick():
             events.extend(batch)
         needed = any(due_recovery(s, now) for s in states.values())
     events.sort(key=rank)
+    if ack:
+        try:
+            launch_ack(ack)
+        except OSError as exc:
+            log("delivery.jsonl",event_id=ack,action="ack_skipped",reason=type(exc).__name__)
     if needed:
         try:
             launch()
@@ -132,6 +171,9 @@ def queue_status(chat):
                  "issued" if p.get("issued") else "waiting")
         pending.append(dict(sender=p.get("sender"),event_id=p.get("event_id"),
                             thread_id=p.get("thread_id"),status=state,
+                            mode=p.get("reply_mode","normal"),
+                            waited=round(max(0,now-p.get("issued",now)),2),
+                            slow=state=="issued" and bool(p.get("slow_logged")),
                             expires_at=deadline(p)))
     path = STATE/"delivery.jsonl"
     outcomes = {}
@@ -152,7 +194,7 @@ def queue_status(chat):
                 if r["action"]=="refused" and key in outcomes:
                     continue
                 outcomes[key] = {k:r[k] for k in ("ts","event_id","thread_id","sender","action",
-                                  "replacement","cause","reason","parts_confirmed") if k in r}
+                                  "replacement","cause","reason","source","parts_confirmed") if k in r}
     return dict(ok=True,chat=chat,pending=pending,
                 continuous={k:v for k,v in st.get("sessions",{}).items() if v>now},
                 recent=list(outcomes.values())[-20:])
@@ -171,6 +213,8 @@ def main():
         return verify_test(sys.argv[2:])
     if sys.argv[1:2] == ["--recover"]:
         return recover_one()
+    if sys.argv[1:2] == ["--ack-ping"] and len(sys.argv)==3:
+        return ack_ping(sys.argv[2])
     if sys.argv[1:2] == ["--complete"]:
         from delivery import acknowledge
         ap = argparse.ArgumentParser()

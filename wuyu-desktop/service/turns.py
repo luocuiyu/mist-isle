@@ -7,6 +7,38 @@ import topic
 STOP = re.compile(r"^(?:(?:请|先|你|你先|请你)\s*)?(?:不要回复|别回复|不要回了|别回了|不用回复|停止回复|别回|不必回复)(?:我|了|啦|了啊)?$")
 TRIM = " \t\r\n。，,！!：:~"
 LIMIT = 64
+ACK_AFTER = 7
+ACK_UNTIL = 15
+
+
+def can_ack(st, p, cfg, chat, now):
+    """Only an isolated, unchanged group mention can take the local route."""
+    groups = cfg.get("quick_ack_groups")
+    if not (isinstance(groups,list) and chat in groups and p and p.get("ping")
+            and p.get("issued") and p.get("role")=="group" and p.get("channel")=="A"
+            and p.get("operation")=="ask" and not p.get("continuous")
+            and len(p.get("events",[]))==1 and not p.get("supersedes")
+            and not st.get("recovery") and not st.get("waiting") and not st.get("muted")
+            and ACK_AFTER <= now-p["created"] < ACK_UNTIL
+            and 0 <= now-p["message_time_bound"] < ACK_UNTIL):
+        return False
+    who, text = engine.preview_parts(st["snapshot"]["preview"].strip())
+    return (known(who) and who==p.get("sender")==p["trigger"]["sender"]
+            and text==p["trigger"]["text"] and engine.MENTION.fullmatch(text) is not None)
+
+
+def reply_mode(p, role):
+    """A hint for the host, never permission to send a canned answer."""
+    if (role=="group" and p.get("channel")=="A" and known(p.get("sender"))
+            and not p.get("continuous") and p.get("operation")=="ask"
+            and not p.get("media") and len(p["events"])==1):
+        text=p["trigger"]["text"]
+        if engine.MENTION.fullmatch(text):
+            return "ping"
+        if engine.MENTION.match(text) and re.fullmatch(
+                r"(?:你好|您好|嗨|哈喽|早|早安|早上好|下午好|晚上好|晚安|在吗|在不在|谢谢|辛苦了)[啊呀嘛啦？?！!。~～]*", main(text)):
+            return "greeting"
+    return "normal"
 
 
 def all_pending(st):

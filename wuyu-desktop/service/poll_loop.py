@@ -1,8 +1,22 @@
 #!/usr/bin/env python3
 """One short-lived process per Hook invocation. Reuse the desktop list handle."""
+import json
 import os
 import sys
 import time
+
+
+def record_wake(outcome, log):
+    prefix = "WAKE new_messages "
+    if not outcome.startswith(prefix):
+        return
+    try:
+        for event in json.loads(outcome[len(prefix):]):
+            log("delivery.jsonl",action="wake_emitted",event_id=event["trigger"]["fp"],
+                mode=event.get("reply_mode","normal"),context=event.get("context_source"),
+                remaining=round(event["expires_at"]-time.time(),3))
+    except (OSError,KeyError,TypeError,ValueError):
+        pass
 
 def main():
     os.umask(0o077)
@@ -26,7 +40,7 @@ def main():
                     gaps.append(t-last)
                 last = t
                 try:
-                    outcome = tick()
+                    outcome = tick(live=True)
                 except TimeoutError:
                     outcome = "SILENT busy"
                 except Exception as exc:
@@ -39,6 +53,7 @@ def main():
                     if outcome is None:
                         continue  # Superseded during the desktop read. Scan for the new version.
                     emit(outcome)
+                    record_wake(outcome,log)
                     return
                 time.sleep(max(0,t+.25-time.monotonic()))
     except TimeoutError:

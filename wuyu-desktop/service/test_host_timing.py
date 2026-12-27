@@ -1,0 +1,126 @@
+"""Host timing, without a real runtime, SSH session or desktop."""
+import importlib.util
+import io
+import json
+import os
+import shlex
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
+spec = importlib.util.spec_from_file_location("host_reply", EXAMPLES / "reply.py")
+reply = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(reply)
+
+
+class HostTimingTests(unittest.TestCase):
+    def setUp(self):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.home = Path(home.name)
+        self.log = self.home / ".wuyu/host_timing.jsonl"
+        self.fp = "a" * 32
+        self.request = dict(fp=self.fp, chat="private-chat", reply="private-text")
+        self.events = [dict(chat=self.request["chat"], trigger=dict(fp=fp, text="private-text"))
+                       for fp in [self.fp, "b"*32]]
+        self.scripts = self.home / "hooks/scripts"
+        self.scripts.mkdir(parents=True)
+        (self.scripts / "muse_persona.py").write_text('print("none")\n')
+        self.recorder = self.scripts / "reply.py"
+        shutil.copyfile(EXAMPLES / "reply.py", self.recorder)
+        runtime = self.home / "runtime"
+        runtime.write_text('wake() { printf "%s\\n" "$2"; }\nsilent() { echo SILENT; }\n')
+        shim = self.home / "workspace/wuyu-service/vm_ssh.sh"
+        shim.parent.mkdir(parents=True)
+        shim.write_text('#!/bin/sh\necho call >> "$HOME/calls"\nprintf "%s\\n" "$RESULT"\n')
+        shim.chmod(0o700)
+        env = patch.dict(os.environ, HOME=str(self.home), HATCH_HOOK_RUNTIME=str(runtime),
+                         PATH=str(Path(sys.executable).parent) + ":" + os.environ["PATH"])
+        env.start()
+        self.addCleanup(env.stop)
+
+    def hook(self, result=None):
+        if result is None:
+            result = "WAKE new_messages " + json.dumps(self.events)
+        return subprocess.check_output(["bash", str(EXAMPLES / "wuyu-desktop-watch.sh")],
+                                       env=dict(os.environ, RESULT=result), text=True,
+                                       timeout=6).strip()
+
+    def invoke(self, args, payload):
+        with patch.object(sys, "stdin", io.StringIO(json.dumps(payload))), \
+                patch.object(sys, "stdout", io.StringIO()):
+            return reply.main(args)
+
+    def records(self):
+        raw = self.log.read_text()
+        self.assertNotIn("private-", raw)
+        return [json.loads(line) for line in raw.splitlines()]
+
+    def test_real_hook_batch_and_one_send_with_mocked_ssh(self):
+        self.assertEqual(json.loads(self.hook()), dict(events=self.events))
+        self.assertEqual((self.home / "calls").read_text().splitlines(), ["call"])
+        with patch.object(reply.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            self.assertEqual(self.invoke(["--started"], dict(fp=self.fp)), 0)
+            run.assert_not_called()
+            self.assertEqual(self.invoke(["--send"], self.request), 0)
+            run.assert_called_once()
+        rows = self.records()
+        self.assertEqual([r["stage"] for r in rows],
+                         ["wake", "wake", "worker_started", "send_start", "ssh_return"])
+        self.assertEqual([r["fp"] for r in rows], [self.fp, "b"*32, self.fp, self.fp, self.fp])
+        self.assertTrue(all(isinstance(r["ts"], float) for r in rows))
+        self.assertEqual(rows[-1]["returncode"], 0)
+        self.assertGreaterEqual(rows[-1]["elapsed"], 0)
+        self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.log.parent.stat().st_mode & 0o777, 0o700)
+
+    def test_reply_uses_same_ssh_route_as_hook_with_quoted_body(self):
+        wrapper=self.home/"workspace/wuyu-service/vm_ssh.sh"
+        request=dict(self.request,reply="a' $(false)\n中文",then=["继续"])
+        route,remote=reply.command(request)
+        self.assertEqual(route,str(wrapper))
+        self.assertEqual(shlex.split(remote)[-5:],
+                         [request["chat"],request["reply"],"--fp",self.fp,"--then=继续"])
+        wrapper.chmod(0o600)
+        self.assertEqual(reply.command(request)[-2:],["wuyu-vm",remote])
+
+    def test_idle_dry_run_and_invalid_marks_never_record(self):
+        self.assertEqual(self.hook("SILENT no_change"), "SILENT")
+        with patch.object(reply.subprocess, "run") as run:
+            self.assertEqual(self.invoke([], self.request), 0)
+            self.assertEqual(self.invoke(["--started"], self.request), 2)
+            self.assertEqual(self.invoke(["--started"], {"fp":"private-invalid"}), 2)
+            self.assertEqual(self.invoke(["--record-wake"], [None, {}, {"trigger":{}}]), 0)
+            run.assert_not_called()
+        self.assertFalse(self.log.exists())
+
+    def test_missing_or_failing_recorder_preserves_wake(self):
+        self.recorder.unlink()
+        self.assertEqual(json.loads(self.hook()), dict(events=self.events))
+        self.recorder.write_text('print("noise")\nraise SystemExit(2)\n')
+        self.assertEqual(json.loads(self.hook()), dict(events=self.events))
+        self.assertFalse(self.log.exists())
+
+    def test_unsafe_destination_is_skipped(self):
+        self.log.parent.mkdir(mode=0o700)
+        target = self.home / "existing"
+        target.write_text("untouched")
+        self.log.symlink_to(target)
+        self.assertEqual(json.loads(self.hook()), dict(events=self.events))
+        self.assertEqual(target.read_text(), "untouched")
+
+    def test_ssh_timeout_is_recorded_once_without_private_command(self):
+        error = subprocess.TimeoutExpired(["ssh", "private-command"], 75)
+        with patch.object(reply.subprocess, "run", side_effect=error) as run:
+            self.assertEqual(self.invoke(["--send"], self.request), 1)
+            run.assert_called_once()
+        start, end = self.records()
+        self.assertEqual(start["stage"], "send_start")
+        self.assertEqual((end["stage"], end["status"], end["returncode"]),
+                         ("ssh_return", "timeout", None))

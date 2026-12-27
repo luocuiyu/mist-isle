@@ -18,6 +18,8 @@ class Rejected(Exception):
 def validate(st, role, fp, now, active=False, before_lock=False):
     if not fp and (role=="group" or st.get("waiting")):
         raise Rejected("ambiguous: pass the exact event --fp")
+    if fp and fp in st.get("receipts",[]):
+        raise Rejected("already_confirmed")
     p = turns.find(st,fp)
     if not p and st.get("pending") and fp:
         raise Rejected("superseded")
@@ -55,7 +57,7 @@ def _echo_record(claim, now):
     return record
 
 
-def check_row(chat, fp, active=False):
+def check_row(chat, fp, active=False, *, quick=False):
     # Commit any newer messages even when the current worker must abort.
     start = time.time()
     row = fresh(chat)
@@ -72,6 +74,8 @@ def check_row(chat, fp, active=False):
             # This function only runs with the exclusive UI lock. A different
             # claim can only outlive its worker here, never a concurrent click.
             result = validate(st,roles[chat],fp,now,active,before_lock=not active)
+            if quick and not turns.can_ack(st,turns.find(st,fp),cfg,chat,now):
+                raise Rejected("ping_changed")
             if not active and st.get("sending"):
                 old = st.pop("sending")
                 st["echoes"] = (st.get("echoes", []) + [_echo_record(old, now)])[-4:]
@@ -126,6 +130,7 @@ def finish(chat, event_id, confirmed, reason, **diagnostics):
             if p:
                 cancel(st,now,reason,p,chat)
         log("delivery.jsonl",chat=chat,event_id=event_id,action=reason,
+            source=sending.get("source","worker"),
             sender=sending.get("sender"),thread_id=sending.get("thread_id"),
             elapsed=round(now-sending["ts"],3), kept_newer=p is None, **diagnostics)
 
@@ -162,7 +167,7 @@ def can_fallback(chat, fp, reason):
         return False
 
 
-def deliver(chat, payload, fp=None, kind="send", transport=None, extra=()):
+def deliver(chat, payload, fp=None, kind="send", transport=None, extra=(), *, quick=False):
     sticker = kind == "send-sticker"
     marker = {"send-image":"[图片]", "send-file":"[文件]", "voice":"[语音]",
               "send-sticker":STICKER_PREVIEWS[0]}.get(kind,payload)
@@ -170,6 +175,7 @@ def deliver(chat, payload, fp=None, kind="send", transport=None, extra=()):
     started = False
     delivered = 0
     target = None
+    received = time.time()
     try:
         if not payload or not payload.strip():
             raise Rejected("empty_payload")
@@ -179,6 +185,15 @@ def deliver(chat, payload, fp=None, kind="send", transport=None, extra=()):
             if chat not in roles:
                 raise Rejected("not_allowed")
             st = states.get(chat,{})
+            if fp:
+                log("delivery.jsonl",chat=chat,event_id=fp,action="send_request",
+                    source="local_ping" if quick else "worker",received_at=received)
+            if quick:
+                p = turns.find(st,fp)
+                if (kind!="send" or extra or transport or not fp or st.get("sending")
+                        or not turns.can_ack(st,p,cfg,chat,time.time()) or not p.get("ack_scheduled")):
+                    raise Rejected("ping_changed")
+                ping_text = p["trigger"]["text"]
             if sticker:
                 event_id = sticker_allowed(st,roles[chat],fp,time.time())
             else:
@@ -190,9 +205,17 @@ def deliver(chat, payload, fp=None, kind="send", transport=None, extra=()):
                 marker = "@"+target+" "+parts[0]
             elif extra:
                 raise Rejected("batch_requires_known_group_sender")
-        with ui_lock(8):
+        with ui_lock(.15 if quick else 8):
             def guard():
-                check_row(chat,event_id,started)
+                check_row(chat,event_id,started,quick=quick)
+
+            if quick:
+                # Do not open a different chat just to send an acknowledgement.
+                # The popup and final guard still use the normal versioned route.
+                guard()
+                rows = dispatch.context_read.visible_tail(chat,6)
+                if not rows or rows[-1].strip()!=ping_text:
+                    raise Rejected("ping_not_last")
 
             def claim():
                 nonlocal started
@@ -204,12 +227,16 @@ def deliver(chat, payload, fp=None, kind="send", transport=None, extra=()):
                     now = time.time()
                     validate(st,roles.get(chat),event_id,now)
                     p = turns.find(st,event_id)
+                    if quick and not turns.can_ack(st,p,cfg,chat,now):
+                        raise Rejected("ping_changed")
                     st["sending"] = dict(id=event_id,content=marker,ts=now,
+                                         source="local_ping" if quick else "worker",
                                          thread_id=p.get("thread_id"),sender=p.get("sender"),
                                          ttl=150 if kind=="voice" else 95)
                     if sticker:
                         st["sending"]["sticker"] = True
                     log("delivery.jsonl",chat=chat,action="sending",event_id=event_id,
+                        source="local_ping" if quick else "worker",prepare=round(now-received,3),
                         age=round(now-p["created"],3),kind=kind,sender=p.get("sender"),
                         thread_id=p.get("thread_id"))
                 started = True
@@ -268,14 +295,17 @@ def deliver(chat, payload, fp=None, kind="send", transport=None, extra=()):
     except Exception as exc:
         reason = str(exc) if isinstance(exc,(Rejected,group_reply.MentionError)) else type(exc).__name__
         if started:
-            superseded = isinstance(exc,Rejected) and not sticker and not delivered
+            superseded = (isinstance(exc,Rejected) or
+                          (quick and isinstance(exc,group_reply.MentionError))) and not sticker and not delivered
             finish(chat,event_id,False,"superseded" if superseded else "unconfirmed",
                    parts_confirmed=delivered,cause=reason)
             if sticker:
                 reason = "unconfirmed; verify before retry: " + reason
         log("delivery.jsonl",chat=chat,event_id=event_id or fp,
-            action="refused",reason=reason)
+            action="ack_skipped" if quick else "refused",reason=reason)
         reply = dict(ok=False,result=reason,event_id=event_id,completed=False,parts_confirmed=delivered)
+        if reason=="already_confirmed":
+            reply.update(already_completed=True,retry_allowed=False)
         if sticker:
             reply["fallback_allowed"] = not started and can_fallback(chat,fp,reason)
         return reply

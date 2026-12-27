@@ -55,7 +55,14 @@ elif [[ "$out" == 'WUYU_PERSONA '*$'\n'* ]]; then
 fi
 case "$out" in
   'WAKE new_messages '*)
-    wake "wuyu_new_messages" "{\"events\": ${out#WAKE new_messages }}" ;;
+    events="${out#WAKE new_messages }"
+    # Optional local timing only. Never send chat data via argv or let a
+    # missing, outdated or stalled helper suppress the actual wake.
+    recorder="${helper%/*}/reply.py"
+    if [[ -f "$recorder" ]]; then
+      timeout -k 1 1 python3 -B "$recorder" --record-wake <<< "$events" >/dev/null 2>&1 || :
+    fi
+    wake "wuyu_new_messages" "{\"events\": $events}" ;;
   'WAKE login_abnormal '*)
     wake "wuyu_login_abnormal" "{\"detail\": ${out#WAKE login_abnormal }}" ;;
   SILENT*) silent "no_change" '{}' ;;

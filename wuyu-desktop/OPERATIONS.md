@@ -36,6 +36,29 @@ python3 -B service/chat_memory.py forget --chat '测试' --role group --note '�
 
 更换虚拟机时先暂停写入，私下备份并复制整个 `service/state/chat_memory/` 目录，保留原来的会话名和角色。新机器将目录权限设为 700、文件权限设为 600，再用 list 按会话核对。只迁移记忆时无需复制待发任务或登录凭证。文件未加密，不能提交到 Git 或公开打包。人格提示词单独保存在 `WECHAT_PERSONA.md`。
 
+## 单独点名的短回复
+
+默认不启用。只在已授权、允许自动短回复的群内，把准确群名加入 VM 的 `config.json`，例如 `"quick_ack_groups": ["测试"]`。设为 `[]` 即关闭。设置不会扩大原会话名单。
+
+仅正式轮询接到一条有明确发送者的纯 @ 才可能触发。内核照常唤醒 Muse。消息到达约 7 秒后，如果还没开始发送，后台进程尝试一次本地文字“在呢”，第一条由微信原生 @ 发问者。15 秒后不再尝试。只在当前可见的目标会话核对最近 6 条，最后一条必须仍是原始 @。有其他消息、图片、待回复项、补读、连续对话或窗口忙等情况会跳过。本地和云端共用同一 fp 与发送锁，任一已完成，另一方不能补发。后续同人追问仍按原规则处理。
+
+普通明确问题保持 120 秒上限。只有已经出现后续消息的孤立点名，才把原点名的有效期缩到 30 秒，避免聊远后再补一句“在呢”。同人补充的新版本有自己的有效期。仅有问候词或含实质问题的消息不会被本地短句代答。
+
+云端后来尝试提交相同 fp 时，如果内核保有该版本的确认回执，会返回 `already_confirmed`、`already_completed=true`、`retry_allowed=false`。这次提交没有发送新消息。`--queue` 保留原来的 `confirmed` 和来源，勿把拒绝重复提交当成漏回。没有回执的过期版本不能推断为已回复。
+
+## 分段计时
+
+按 `trigger.fp` 对齐 VM 的 `event_id` 和宿主的 `fp`。先在 VM 执行 `python3 -B service/poll.py --queue '测试'`。已分发的任务显示 `waited` 秒，超过 20 秒仍未开始发送时标记 `slow`，每个版本只记录一次，不重启 Worker。
+
+| 位置 | 记录 | 对应阶段 |
+| --- | --- | --- |
+| VM 的 `service/state/delivery.jsonl` | `context_ready`、`wake_emitted` | 补读完成、正式轮询输出 WAKE。只带预览时可能没有补读记录 |
+| Muse 的 `~/.wuyu/host_timing.jsonl` | `wake`、可选的 `worker_started` | 准备调用平台 wake、实际启动回调。没有回调就无法拆出排队耗时 |
+| 同上 | `send_start`、`ssh_return` | 回复工具准备发送、SSH 返回。只覆盖通过新版 reply.py 发送的文字。退出码不能证明收件端已读 |
+| VM 的 `delivery.jsonl` | `waiting_for_send`、`send_request`、`sending`、`confirmed` | 等待过久、请求进入发送模块、已取得发送权、客户端确认。source 区分 worker 和 local_ping |
+
+宿主日志只记事件编号、时间和执行状态，不记正文。两台机器时钟有偏差时分别在各自日志内计算时差。缺记录时如实说明，不能把 `wake` 到 `send_start` 的整个间隔视为模型推理。未更新宿主脚本时 VM 的计时仍可用。
+
 ## 状态和耗时
 
 在安装目录执行 `python3 -B service/poll.py --queue '测试'` 可查看当前任务和近期结果。空队列不能证明已回复。按 event_id 对照 confirmed、cancelled、revised、refused 和 unconfirmed。issued 只说明内核已分发，无法据此判断云端是否生成完毕。

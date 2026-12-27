@@ -148,7 +148,7 @@ def read(chat, fp, limit=6):
                 check_row(chat, fp)
                 return {"messages": msgs[-limit:]}
     except Rejected as exc:
-        return {"obsolete": str(exc) in ("no_current_event", "expired", "superseded",
+        return {"obsolete": str(exc) in ("no_current_event", "expired", "superseded","already_confirmed",
                                          "not_allowed", "already_claimed", "claim_lost")}
     except Exception:
         # Desktop changes, inactive conversations and busy windows use the normal reader.

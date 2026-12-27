@@ -12,6 +12,8 @@ from pathlib import Path
 from dispatch import (STATE, ROOT, config, transaction, lock, ui_lock, save, load,
                       observe, ready, recover, log, rank)
 import listener
+import turns
+from dispatch import deadline
 
 _CHILD = None
 
@@ -115,9 +117,55 @@ def tick():
     return "WAKE new_messages " + json.dumps(events,ensure_ascii=False) if events else "SILENT no_change"
 
 
+def queue_status(chat):
+    """Read one allowlisted queue without consuming events or touching WeChat."""
+    from collections import deque
+    now = time.time()
+    _, roles = config()
+    if chat not in roles:
+        return {"ok":False,"reason":"not_allowed"}
+    st = load("engine_state.json",{}).get(chat,{})
+    pending = []
+    for p in turns.all_pending(st):
+        state = ("expired" if deadline(p)<=now else
+                 "sending" if st.get("sending",{}).get("id")==p.get("event_id") else
+                 "issued" if p.get("issued") else "waiting")
+        pending.append(dict(sender=p.get("sender"),event_id=p.get("event_id"),
+                            thread_id=p.get("thread_id"),status=state,
+                            expires_at=deadline(p)))
+    path = STATE/"delivery.jsonl"
+    outcomes = {}
+    if path.exists():
+        with path.open("rb") as f:
+            f.seek(max(0,os.fstat(f.fileno()).st_size-131072))
+            for line in deque(f, maxlen=512):
+                try:
+                    r = json.loads(line)
+                except (ValueError,UnicodeError):
+                    continue
+                if r.get("chat")!=chat or not r.get("event_id"):
+                    continue
+                if r.get("action") not in ("confirmed","cancelled","revised","superseded",
+                                           "unconfirmed","refused","orphaned_claim"):
+                    continue
+                key = r["event_id"]
+                if r["action"]=="refused" and key in outcomes:
+                    continue
+                outcomes[key] = {k:r[k] for k in ("ts","event_id","thread_id","sender","action",
+                                  "replacement","cause","reason","parts_confirmed") if k in r}
+    return dict(ok=True,chat=chat,pending=pending,
+                continuous={k:v for k,v in st.get("sessions",{}).items() if v>now},
+                recent=list(outcomes.values())[-20:])
+
+
 def main():
     os.umask(0o077)
     STATE.mkdir(parents=True, exist_ok=True)
+    if sys.argv[1:2] == ["--queue"]:
+        parser = argparse.ArgumentParser()
+        parser.add_argument("--queue",required=True)
+        print(json.dumps(queue_status(parser.parse_args().queue),ensure_ascii=False))
+        return
     if sys.argv[1:2] == ["--verify-test"]:
         from verify_group import main as verify_test
         return verify_test(sys.argv[2:])

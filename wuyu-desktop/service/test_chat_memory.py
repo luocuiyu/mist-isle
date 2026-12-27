@@ -27,6 +27,64 @@ class MemoryTests(unittest.TestCase):
     def group(self, text, chat="甲", sender="甲", source="A"):
         return memory.context(self.state, chat, "group", sender, text, source=source)
 
+    def test_another_ai_process_reopens_utf8_notes_on_disk(self):
+        (self.state/"chat_memory").mkdir(parents=True)
+        (self.root/"config.json").write_text(json.dumps(dict(roles={"甲":"owner","乙":"ordinary"})))
+        def tool(op, note=None, chat="甲", role="owner"):
+            cli = [sys.executable,"-B",memory.__file__,op,"--chat",chat,"--role",role]
+            if note:
+                cli += ["--note",note]
+            p = subprocess.run(cli,env=dict(os.environ,WUYU_HOME=str(self.root),
+                WUYU_CONFIG=str(self.root/"config.json")),capture_output=True,text=True)
+            return json.loads(p.stdout)
+        self.assertEqual(tool("add","我喜欢绿茶")["action"],"saved")
+        self.assertEqual(tool("remember","每周跑步")["action"],"saved")
+        self.assertEqual(tool("list")["notes"],["我喜欢绿茶","每周跑步"])
+        self.assertEqual(tool("list",chat="乙")["action"],"refused")
+        self.assertEqual(tool("list",chat="乙",role="ordinary")["notes"],[])
+        self.assertEqual(tool("forget","每周跑步")["action"],"forgotten")
+        self.assertEqual(self.direct("查看记忆")["notes"],["我喜欢绿茶"])
+        self.assertIn("我喜欢绿茶",memory._path(self.state,"甲","owner").read_text())
+
+    def test_auto_notes_are_bounded_and_never_replace_manual_notes(self):
+        for i in range(memory.MAX_NOTES-1):
+            self.direct("记住：约定"+str(i))
+        auto=lambda s:memory.auto_remember(self.state,"甲","owner","甲",s)
+        self.assertEqual(auto("我喜欢喝茶。")["action"],"saved")
+        self.assertEqual(auto("我喜欢喝茶")["action"],"exists")
+        self.assertEqual(auto("我喜欢咖啡")["action"],"saved")
+        self.assertEqual(self.direct("查看记忆")["notes"][-1],"我喜欢咖啡")
+        self.direct("记住：我喜欢咖啡")
+        self.assertEqual(auto("我喜欢清茶")["action"],"refused")
+        self.assertEqual(len(self.direct("查看记忆")["notes"]),memory.MAX_NOTES)
+
+    def test_auto_scope_controls_and_sensitive_inputs(self):
+        def auto(s):
+            return memory.auto_remember(self.state,"甲","owner","甲",s)["action"]
+        for s in ("我喜欢密码","我喜欢上网吗","我喜欢茶\n引用 甲 的消息：我喜欢喝水",
+                  "我喜欢喝茶不要记住","我的电话是123456","我喜欢今天","我喜欢吃药"):
+            self.assertNotEqual(auto(s),"saved")
+        self.assertEqual(self.direct("关闭自动记忆")["action"],"auto_off")
+        self.assertEqual(auto("我喜欢喝水"),"refused")
+        self.assertEqual(self.direct("开启自动记忆")["action"],"auto_on")
+        self.assertEqual(auto("我喜欢喝水"),"saved")
+        for who,source,text in [("unknown","A","@Muse 本群吉祥物是海星"),
+                                ("乙","B","@Muse 本群吉祥物是海星"),("乙","A","@Muse 我喜欢茶")]:
+            self.assertNotEqual(memory.auto_remember(self.state,"甲","group",who,text,
+                                                     source=source)["action"],"saved")
+        self.assertEqual(memory.auto_remember(self.state,"甲","group","乙",
+                           "@Muse 本群吉祥物是海星")["action"],"saved")
+        self.assertEqual(self.group("@Muse 查看本群记忆")["notes"],["本群吉祥物是海星"])
+        self.assertEqual(self.direct("查看记忆")["notes"],["我喜欢喝水"])
+
+    def test_legacy_notes_protected_when_upgraded(self):
+        path = memory._path(self.state,"甲","owner")
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps(dict(scope=path.stem,notes=["旧约定"])))
+        self.assertEqual(memory.add_note(self.state,"甲","owner","我喜欢吃桃")["action"],"saved")
+        self.assertEqual(json.loads(path.read_text())["automatic"],[1])
+        self.assertEqual(self.direct("查看记忆")["notes"],["旧约定","我喜欢吃桃"])
+
     def test_exact_name_role_and_sender_boundaries(self):
         self.assertEqual(self.direct("记住：我偏爱清茶")["action"], "saved")
         self.assertEqual(self.direct("查看记忆", chat="乙")["notes"], [])

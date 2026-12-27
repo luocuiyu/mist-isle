@@ -10,6 +10,7 @@ import unicodedata
 
 import dispatch as d
 import delivery
+import turns
 
 TTL = 90
 LIMIT = 15
@@ -97,7 +98,7 @@ def search(chat, query, fp=None, limit=10, inline=False):
         if fp is not None:
             with d.transaction() as (states, _, roles):
                 delivery.validate(states.get(chat, {}), roles.get(chat), fp, now)
-                expires = min(expires, d.deadline(states[chat]["pending"]))
+                expires = min(expires, d.deadline(turns.find(states[chat],fp)))
         folder = _directory()
         _cleanup(folder, now)
         key = secrets.token_hex(16)

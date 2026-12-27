@@ -133,8 +133,9 @@ class GroupTests(unittest.TestCase):
         self.step("回答我", 1, 4)
         a = self.step("回答我", 2, 6, msgs=[AT, "回答我"])
         self.assertEqual(a["preview"]["unread_delta"], 2)
-        self.assertTrue(self.state["mention_ctx"]["used"])
-        self.assertTrue(self.state["pending"]["followup"]["inferred"])
+        self.assertFalse(self.state["mention_ctx"]["used"])
+        self.assertEqual(self.state["pending"]["sender"],"unknown")
+        self.assertNotIn("followup",self.state["pending"])
 
     def test_24_late_context(self):
         self.step("回答我", 8, 1)

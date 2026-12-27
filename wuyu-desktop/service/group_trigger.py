@@ -17,8 +17,26 @@ def configure(account="Muse", owner=""):
 
 configure()
 QUOTE = topic.QUOTE
-DIRECT = re.compile(r"回答我|在吗|[?？]$")
+DIRECT = re.compile(r"回答我|在吗|[?？]$|(?:吗|么|呢|嘛|怎么样|如何|多少|为什么|咋办|怎么看)[呀啊啦。！! ]*$|你觉得|能不能|可不可以")
 WINDOW, COOLDOWN, TTL = 15, 8, 3600
+CONTINUOUS = 300
+CONT_START = {"开启连续对话", "开始连续对话", "连续对话开启"}
+CONT_STOP = {"停止连续对话", "关闭连续对话", "结束连续对话"}
+IMAGE = {"[图片]", "【图片】", "[照片]", "[图片消息]"}
+
+
+def preview_parts(value):
+    """Use the sender prefix only. Never infer an author from a quote or @."""
+    tapped = re.fullmatch(r'["“]([^"”\n]{1,64})["”]\s*拍了拍\s*["“][^"”\n]+["”].*', value)
+    if tapped:
+        return tapped[1], value
+    parts = re.split("[:：]", value, maxsplit=1)
+    if len(parts) == 2:
+        sender = parts[0].strip()
+        clock = re.search(r"\d$", sender) and re.match(r"\d\d(?:\D|$)", parts[1])
+        if 0 < len(sender) <= 64 and not clock and not re.search(r"[@＠\r\n]|^引用 |^\[", sender):
+            return sender, parts[1].strip()
+    return "", value.strip()
 
 
 def join_pages(older, newer):
@@ -48,8 +66,8 @@ def reply_input(text):
             "quote": original.strip()}
 
 
-def fingerprint(chat, text):
-    return hashlib.sha1((chat + text.strip()).encode()).hexdigest()
+def fingerprint(chat, text, sender=""):
+    return hashlib.sha1(("\0".join((chat, sender, text.strip()))).encode()).hexdigest()
 
 
 def self_recent(state, text, now):
@@ -58,7 +76,7 @@ def self_recent(state, text, now):
 
 
 def merge(state, trigger):
-    """One slot per group. Keep the strongest, newest event and ordinary due time."""
+    """Merge a single turn. Production isolates independent turns before merging."""
     now, priority = trigger["ts"], trigger["priority"]
     slot = state.setdefault("pending", {})
     slot["events"] = (slot.get("events", []) + [trigger])[-50:]
@@ -131,7 +149,6 @@ def scan(state, chat, cur, now, read):
     if cur.get("preview") is None:
         return result
     old = state.get("snapshot")
-    previous_scan = state.get("scanned_at", now)
     state.update(snapshot=cur.copy(), scanned_at=now)
     # Production expiry belongs to dispatch.expire(), including version invalidation.
     if old is None:
@@ -142,9 +159,7 @@ def scan(state, chat, cur, now, read):
         state["flag_consumed"] = False
     if cur["preview"] == old["preview"] and delta <= 0 and not rising:
         return result
-    parts = re.split("[:：]", cur["preview"], maxsplit=1)
-    sender = parts[0].strip() if len(parts) == 2 else ""
-    text = parts[-1].strip()
+    sender, text = preview_parts(cur["preview"])
     ev = dict(chat=chat, sender=sender, content=text, t=now, unread=cur["unread"],
               at=cur["tagged"], unread_delta=delta)
     result["preview"] = ev
@@ -197,13 +212,8 @@ def scan(state, chat, cur, now, read):
             slot.update(context_msgs=msgs, channel_b_confirmed=text in msgs)
         elif hits and not ev.get("handled"):
             idx, msg, fp = hits[-1]
-            # A lost preview cannot prove the author. Allow only a bounded,
-            # adjacent two-message pair, marked as inferred in dry-run output.
-            adjacent = bool(delta == 2 and 0 <= now - previous_scan <= WINDOW
-                            and idx == len(msgs) - 2 and msgs[-1] == text
-                            and sender and DIRECT.search(body(text)))
-            install(state, dict(text=msg, fp=fp, sender=sender if adjacent else "unknown",
-                                source="B", ts=now, priority=9), inferred=adjacent)
+            # Adjacency is not proof of authorship.
+            install(state, dict(text=msg, fp=fp, sender="unknown", source="B", ts=now, priority=9))
             state["pending"]["context_msgs"] = msgs
             result["triggered"] = True
     if not ev.get("handled") and follow(state, ev):

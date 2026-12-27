@@ -19,11 +19,12 @@ sys.path.insert(0, str(ROOT / "adapter"))
 import group_trigger as engine
 import topic
 import chat_memory
+import context_read
+import turns
 
 STOP = re.compile(r"不要回复|别回复|不要回了|别回了|不用回复|停止回复")
 UI = os.environ.get("WUYU_UI_LOCK", "/tmp/wuyu-ui.lock")
 MAX_AGE = 120
-DRIFT = 6
 HOLD = 0.32
 MAX_HOLD = 1.2
 
@@ -99,7 +100,9 @@ def transaction(timeout=1):
         yield states, cfg, roles
         if states != before:
             save("engine_state.json", states)
-            for key, name in [("pending","pending"), ("mention_ctx","mention_ctx"),
+            save("pending.json", {c:turns.all_pending(s) for c,s in states.items()
+                                  if isinstance(s,dict) and s.get("pending")})
+            for key, name in [("mentions","mention_ctx"),
                               ("snapshot","snapshot"), ("processed","processed_at_fps")]:
                 save(name + ".json", {c:s[key] for c,s in states.items()
                                      if isinstance(s,dict) and s.get(key)})
@@ -141,12 +144,20 @@ def echo(st, text, delta, now):
     return False
 
 
-def cancel(st, now, reason):
-    p = st.pop("pending", None)
-    if p and p.get("issued"):
-        st["require_fp_until"] = now + MAX_AGE
+def cancel(st, now, reason, p=None, chat=None):
+    if p is None:
+        p = st.get("pending")
+    if p:
+        turns.remove(st,p)
+        if p.get("issued"):
+            st["require_fp_until"] = now + MAX_AGE
+        who = p.get("sender")
+        ctx = st.get("mentions",{}).get(who)
+        if ctx and ctx["thread_id"] == p.get("thread_id"):
+            st["mentions"].pop(who)
+        log("delivery.jsonl",chat=chat or p.get("chat"),action="cancelled",
+            event_id=p.get("event_id"),sender=who,reason=reason,thread_id=p.get("thread_id"))
     st.pop("mention_ctx", None)
-    st.pop("recovery", None)
     st["last_drop"] = reason
 
 
@@ -179,120 +190,137 @@ def version(st, now, previous, role, observed=None):
     first = previous.get("burst_at", now) if not previous.get("issued") else now
     p["burst_at"] = first
     p["due_at"] = min(first + MAX_HOLD, now + (.15 if p.get("supersedes") else HOLD))
-    st.pop("recovery", None)
 
 
 def observe(st, chat, role, row, now, actor="Muse", participation_groups=None):
-    """Fast path. Queue only missing group mentions for desktop recovery."""
+    """Observe a single list-row change. Independent tasks share only the desktop."""
     if row.get("preview") is None:
         return
     expire(st, now)
     old = st.get("snapshot")
-    prev_time = st.get("scanned_at", now)
     if old is None:
         st.update(snapshot=row.copy(), scanned_at=now)
         return
     delta = row["unread"] - old["unread"]
     rising = row["tagged"] and not old["tagged"]
     changed = old["preview"] != row["preview"] or delta > 0
+    st["snapshot"] = row.copy()
+    if not row["tagged"]:
+        st["flag_consumed"] = False
     if not changed and not rising:
-        if old != row:
-            st["snapshot"] = row.copy()
-            if not row["tagged"]:
-                st["flag_consumed"] = False
         return
-    group = role == "group"
-    parts = (re.split("[:：]", row["preview"], 1)
-             if group and not sticker_preview(row["preview"]) else [row["preview"]])
-    who = parts[0].strip() if len(parts)==2 else ""
-    text = parts[-1].strip()
-    if (not who or who == actor) and echo(st, text, delta, now):
-        st.update(snapshot=row.copy(), scanned_at=now)
-        log("delivery.jsonl", chat=chat, action="echo_filtered")
+    previous_scan = st.get("scanned_at",now)
+    st["scanned_at"] = now
+    group = role=="group"
+    raw = row["preview"].strip()
+    who,text = engine.preview_parts(raw) if group else (chat,raw)
+    if not changed:
+        # WeChat may paint the @ badge one scan after the same preview. Do
+        # not issue the same turn twice just because the badge caught up.
+        if group and rising and not engine.mention(text) and not st.get("recovery"):
+            st["recovery"] = dict(id=secrets.token_hex(8),ts=now,delta=0,old_text=text,
+                                  previous=previous_scan,row=row,tries=0,actor=actor,
+                                  expand=True,rising=True)
+        st["flag_consumed"]=True
         return
-    if changed and STOP.search(engine.body(text)):
-        cancel(st, now, "muted")
-        st.update(snapshot=row.copy(), scanned_at=now, muted=group)
+    if echo(st, raw, delta, now) or (who==actor and echo(st,text,delta,now)):
+        log("delivery.jsonl",chat=chat,action="echo_filtered")
         return
     observed = latest_possible(row, now)
-    if now - observed >= MAX_AGE:
-        cancel(st, now, "stale_preview")
-        st.update(snapshot=row.copy(), scanned_at=now)
-        log("delivery.jsonl", chat=chat, action="stale_preview")
+    if now-observed >= MAX_AGE:
+        st["last_drop"]="stale_preview"
+        log("delivery.jsonl",chat=chat,action="stale_preview")
         return
-    if group and st.get("muted") and not engine.mention(text):
-        st.update(snapshot=row.copy(), scanned_at=now)
-        return
-    previous = copy.deepcopy(st.get("pending", {}))
-    if group and changed and previous.get("channel") == "ambient":
-        cancel(st, now, "conversation_advanced")
-        previous = {}
-    if changed and previous and topic.withdrawn(previous, who if group else chat, text, actor, now):
-        others = topic.remaining(previous, who, now) if group else []
-        cancel(st, now, "withdrawn")
-        st.update(snapshot=row.copy(), scanned_at=now)
-        if others:
-            for item in others:
-                engine.merge(st, item)
-            version(st, now, previous, role, previous.get("message_time_bound", previous["created"]))
-        return
-    if group:
+    st["previews"] = (st.get("previews", []) + [raw])[-15:]
+    if not group:
+        if not changed or not text:
+            return
+        if STOP.search(engine.body(text)) or topic.retraction(text,actor):
+            cancel(st, now, "withdrawn", chat=chat)
+            return
+        previous = copy.deepcopy(st.get("pending",{}))
+        engine.install(st, dict(text=text, fp=engine.fingerprint(chat,text),
+                        sender=chat, source="A",ts=now,priority=10))
+        st["pending"]["thread_id"] = previous.get("thread_id") or secrets.token_hex(12)
+        # Apply explicit private changes in arrival order. A burst can replace
+        # the trigger before ready(), including a request to stop remembering.
+        st["pending"].pop("memory_result",None)
+        if text in chat_memory.SWITCH or chat_memory.COMMAND.fullmatch(text):
+            st["pending"]["memory_result"] = chat_memory.context(STATE,chat,role,chat,text)
+    else:
+        action, previous = turns.decide(st,who,text,now,actor)
+        if st.get("muted"):
+            if not engine.mention(text):
+                return
+            st["muted"] = False
+        # Ambient invitations are disposable. Explicit questions are not.
+        for item in turns.all_pending(st):
+            if item.get("channel")=="ambient":
+                cancel(st,now,"conversation_advanced",item,chat)
+        if action in ("mute","close","withdraw"):
+            if action=="withdraw":
+                cancel(st,now,"withdrawn",previous,chat)
+                return
+            if not turns.known(who):
+                return
+            st.get("sessions",{}).pop(who,None)
+            st.get("mentions",{}).pop(who,None)
+            for item in turns.all_pending(st):
+                if item.get("sender")==who:
+                    cancel(st,now,"stopped_by_sender",item,chat)
+            if action=="mute":
+                return
+            previous = None
+        if action=="nudge":
+            return
+        done = st["processed"] = {k:v for k,v in st.get("processed",{}).items()
+                                   if 0<=now-v<engine.TTL}
+        tagged = row["tagged"] and (not st.get("flag_consumed") or delta>6)
+        if row["tagged"]:
+            st["flag_consumed"]=True
         if changed and st.get("recovery"):
             job = st["recovery"]
-            job["later"] = job.get("later",0) + max(1,delta)
-            if job["later"] >= DRIFT:
-                st.pop("recovery")
-        # A quick confirmed answer may already have cleared its slot. Reopen
-        # only for a verified, one-time follow-up from the original sender.
-        ctx = st.get("mention_ctx") or {}
-        if (not previous and ctx.get("source")=="A" and who and who==ctx.get("sender")
-                and not ctx.get("used") and 0 < now-ctx.get("at_ts",0) <= engine.WINDOW
-                and not engine.mention(text)
-                and (engine.DIRECT.search(engine.body(text)) or topic.clarification(text))
-                and ctx.get("answered") and not st.get("muted")):
-            engine.merge(st,ctx["trigger"])
-        # A newer direct question must not be hidden by a previous higher priority.
-        if engine.mention(text) and previous:
-            st["pending"]["priority"] = 0
-        # We already checked direction and unread growth for echo filtering.
-        saved = st.pop("last_self_send", None)
-        try:
-            result = engine.scan(st, chat, row, now, lambda n: [])
-        finally:
-            if saved:
-                st["last_self_send"] = saved
-        triggered = result["triggered"]
-        if (changed and not triggered and not result["reads"] and now-observed < 20 and
-                topic.invited(st, chat, who, text, now, actor, participation_groups)):
-            engine.install(st, dict(text=text, fp=engine.fingerprint(chat,text),
-                                    sender=who, source="ambient", ts=now, priority=2))
-            st["last_invite_at"] = now
-            triggered = True
-        if result["reads"] and not engine.mention(text) and not triggered:
-            st["recovery"] = dict(id=secrets.token_hex(8), ts=now, delta=delta,
-                                  old_text=re.split("[:：]",old["preview"] or "",1)[-1].strip(),
-                                  previous=prev_time, row=row, tries=0, actor=actor,
-                                  expand=20 in result["reads"], rising=rising)
-    else:
-        st.update(snapshot=row.copy(), scanned_at=now)
-        triggered = changed and bool(text)
-        if triggered:
-            engine.install(st, dict(text=text, fp=engine.fingerprint(chat,text),
-                           sender=chat, source="A", ts=now, priority=10))
-    if changed:
-        st["previews"] = (st.get("previews", []) + [row["preview"]])[-6:]
-    if triggered:
-        version(st, now, previous, role, observed)
-        log("preview_events.jsonl", chat=chat, t=now, unread_delta=delta,
-            content=text, sender=who if group else chat, event_id=st["pending"]["event_id"])
-    elif group and changed and previous and st.get("pending"):
-        p = st["pending"]
-        p["behind"] = topic.distance(p, who, text, delta)
-        if p["behind"] >= DRIFT:
-            recovery = st.get("recovery")
-            cancel(st, now, "conversation_advanced")
-            if recovery:
-                st["recovery"] = recovery
+            job["later"] = job.get("later",0)+max(1,delta)
+        if action=="ignore":
+            if tagged or delta>1:
+                st["recovery"] = dict(id=secrets.token_hex(8),ts=now,delta=delta,
+                        old_text=engine.preview_parts(old["preview"] or "")[1],
+                        previous=previous_scan,row=row,tries=0,actor=actor,
+                        expand=bool(tagged or delta>6),rising=rising)
+                return
+            if not (changed and now-observed<20 and topic.invited(
+                    st,chat,who,text,now,actor,participation_groups)):
+                return
+            engine.install(st, dict(text=text,fp=engine.fingerprint(chat,text,who),
+                           sender=who,source="ambient",ts=now,priority=2))
+            st["last_invite_at"]=now
+        else:
+            if not previous and len(turns.all_pending(st))>=turns.LIMIT:
+                log("delivery.jsonl",chat=chat,action="capacity",sender=who)
+                return
+            p = turns.build(st,chat,who,text,now,action,previous)
+            if previous:
+                turns.remove(st,previous)
+            turns.push(st,p)
+            done[engine.fingerprint(chat,text,who)] = now
+            if engine.mention(text):
+                # The anonymous recovery path sees the same text without its author.
+                done[engine.fingerprint(chat,text)] = now
+            if delta>1 and not st.get("recovery"):
+                st["recovery"] = dict(id=secrets.token_hex(8),ts=now,delta=delta,
+                        old_text=engine.preview_parts(old["preview"] or "")[1],
+                        previous=previous_scan,row=row,tries=0,actor=actor,
+                        expand=delta>6,rising=rising)
+    p = st["pending"]
+    p["chat"] = chat
+    version(st,now,previous or {},role,observed)
+    if group and (turns.bare(text) or text in engine.IMAGE):
+        p["due_at"]=min(now+1.4,p["burst_at"]+2.5)
+    if p.get("supersedes"):
+        log("delivery.jsonl",chat=chat,action="revised",sender=who,
+            event_id=p["supersedes"],replacement=p["event_id"],thread_id=p.get("thread_id"))
+    log("preview_events.jsonl",chat=chat,t=now,unread_delta=delta,
+        content=text,sender=who,event_id=p["event_id"],thread_id=p.get("thread_id"))
 
 
 def lifetime(p):
@@ -304,16 +332,18 @@ def deadline(p):
 
 
 def expire(st, now):
-    p = st.get("pending")
-    if p and now >= deadline(p):
-        cancel(st, now, "expired")
+    turns.migrate(st,now)
+    for p in turns.all_pending(st):
+        if now>=deadline(p):
+            cancel(st,now,"expired",p)
     if now - st.get("recovery", {}).get("ts", now) > 25:
         st.pop("recovery", None)
     inflight = st.get("sending")
     if inflight and now - inflight["ts"] > inflight["ttl"]:
         st.pop("sending")
-        if st.get("pending", {}).get("event_id") == inflight["id"]:
-            cancel(st, now, "unconfirmed")
+        p = turns.find(st,inflight["id"])
+        if p:
+            cancel(st,now,"unconfirmed",p)
 
 
 def sticker_mode(st, pending, memory):
@@ -328,31 +358,35 @@ def sticker_mode(st, pending, memory):
     return "optional"
 
 
-def event(chat, st, role):
-    p = st["pending"]
+def event(chat, st, role, p=None):
+    p = p or st["pending"]
     t = dict(p["trigger"], fp=p["event_id"])
     full = p.get("context_msgs") if p["channel"] == "B" else None
-    # Preserve simultaneous questions by different senders, but not obsolete turns.
-    questions = {}
-    for item in p.get("events", []):
-        if item["ts"] >= p["created"]-15 and item.get("sender"):
-            questions.pop(item["sender"], None)
-            questions[item["sender"]] = item["text"]
     latest = p.get("latest_related_content")
-    memory = chat_memory.context(STATE, chat, role, t["sender"], latest or t["text"],
-                                 source="followup" if latest else t["source"])
-    p["sticker_mode"] = sticker_mode(st, p, memory)
-    return dict(chat=chat, role=role, **st["snapshot"], trigger=t, sender=p["sender"],
-                chat_memory=memory, sticker_mode=p["sticker_mode"],
-                questions=[dict(sender=k,text=v) for k,v in list(questions.items())[-6:]],
-                latest_related_content=p.get("latest_related_content"),
-                priority=p["priority"], channel=p["channel"], due_at=p["due_at"],
-                supersedes=p.get("supersedes"), expires_at=deadline(p),
-                reply_input=p["reply_input"], followup=p.get("followup"),
-                context_msgs=full or st.get("previews", []),
+    sender = p["sender"]
+    items = [i for i in p.get("events",[]) if i.get("sender")==sender][-15:]
+    questions = [dict(sender=sender,text=i["text"]) for i in items if i.get("text")]
+    memory = p.get("memory_result") or chat_memory.context(
+        STATE,chat,role,sender,latest or t["text"],source="followup" if latest else t["source"])
+    p["sticker_mode"] = sticker_mode(st,p,memory)
+    continuous = bool(p.get("continuous"))
+    target = sender if role=="group" and turns.known(sender) and p["channel"]=="A" else None
+    hint = ("同群不同 fp 分别答，只答 thread_msgs 中提问者，background_msgs 仅背景，不能猜作者。"
+            "有 reply_target 时内核只在首条原生@，正文不用写@。多条一次传，第二条起用 --then 参数。"
+            "文字 listener.py send，表情按 sticker_mode 用 sticker.py。各命令带原 chat 和 --fp，"
+            "过期就停，只有 completed=true 才算回复成功。")
+    data = dict(chat=chat,role=role,**st["snapshot"],trigger=t,sender=sender,
+                thread_id=p.get("thread_id"),thread_msgs=items,reply_target=target,
+                chat_memory=memory,sticker_mode=p["sticker_mode"],questions=questions,
+                latest_related_content=latest,priority=p["priority"],channel=p["channel"],
+                due_at=p["due_at"],supersedes=p.get("supersedes"),expires_at=deadline(p),
+                reply_input=p["reply_input"],followup=p.get("followup"),
                 context_source="fulltext" if full else "preview",
-                delivery="文字用 listener.py send，原生表情按 sticker_mode 用宿主 sticker.py 搜图后看图选一张。"
-                         "各命令都带原 chat 和 --fp <trigger.fp>，只发一种。过期就停，成功自动回写。")
+                continuous=continuous,continuous_stop=bool(p.get("continuous_stop")),
+                operation=p.get("operation"),context_read=15 if continuous else 6,delivery=hint)
+    if role=="group":
+        data["preview"]=latest or t["text"]
+    return context_read.scope(data,full or st.get("previews",[]))
 
 
 def rank(e):
@@ -363,19 +397,19 @@ def ready(states, roles, now, visible):
     result = []
     for chat, st in states.items():
         expire(st, now)
-        p = st.get("pending")
-        if not p or chat not in visible or st.get("muted"):
+        if chat not in visible or st.get("muted"):
             continue
-        if st.get("sending") and st["sending"].get("id") == p.get("event_id"):
-            continue
-        if p.get("role") != roles[chat] or not p.get("event_id"):
-            cancel(st, now, "old_format_or_role_change")
-            continue
-        if p.get("issued") or now < p["due_at"]:
-            continue
-        p["issued"] = now
-        result.append(event(chat, st, roles[chat]))
-        log("decisions.jsonl", chat=chat, pending=p, lag=round(now-p["created"],3))
+        for p in turns.all_pending(st):
+            if st.get("sending",{}).get("id") == p.get("event_id") and p.get("event_id"):
+                continue
+            if p.get("role") != roles[chat] or not p.get("event_id"):
+                cancel(st,now,"old_format_or_role_change",p,chat)
+                continue
+            if p.get("issued") or now < p["due_at"]:
+                continue
+            p["issued"]=now
+            result.append(event(chat,st,roles[chat],p))
+            log("decisions.jsonl",chat=chat,pending=p,lag=round(now-p["created"],3))
     return sorted(result, key=rank)
 
 
@@ -384,46 +418,47 @@ def recover(st, chat, task, msgs, now):
     if st.get("recovery",{}).get("id") != task["id"] or now-task["ts"] > 25:
         return
     task = st.pop("recovery")
-    if st.get("muted"):
+    if st.get("muted") or (task.get("later") and len(msgs) <= task["later"]):
         return
     processed = st.setdefault("processed", {})
-    # If unread stays at zero, use the last known preview as an anchor.
-    boundary = len(msgs)-task["delta"]-task.get("later",0)
+    # Limit to the original burst, excluding newer rows which the scanner
+    # has already handled. Unread growth counts occurrences, not unique text.
+    end = len(msgs)-task.get("later",0)
+    boundary = max(0,end-task["delta"])
     if task["delta"] <= 0 and task["rising"]:
-        anchor = [i for i,m in enumerate(msgs) if m.strip()==task["old_text"]]
-        boundary = anchor[-1]+1 if anchor else len(msgs)
+        anchor = [i for i,m in enumerate(msgs[:end]) if m.strip()==task["old_text"]]
+        boundary = anchor[-1]+1 if anchor else end
+    last_preview = engine.preview_parts(task["row"]["preview"])[1]
+    # Only the visible last occurrence was handled by channel A. If another
+    # person wrote identical words just before it, they still need their turn.
+    if end and engine.mention(last_preview) and msgs[end-1].strip()==last_preview:
+        end -= 1
     hits = []
-    for idx, raw in enumerate(msgs):
-        text = raw.strip()
+    for idx in range(boundary,end):
+        text = msgs[idx].strip()
         key = engine.fingerprint(chat, text)
-        if engine.mention(text) and key not in processed:
+        if engine.mention(text) and (task["delta"]>0 or key not in processed):
             processed[key] = now
-            if idx >= boundary:
-                hits.append((idx,text,key))
+            hits.append((idx,text,key))
     if not hits:
         return
-    idx, text, key = hits[-1]
-    # B cannot establish authorship. Never restore a buried question across
-    # a correction, a withdrawal or a request to stop in the same batch.
-    if any(topic.clarification(s) or topic.retraction(s, task.get('actor', 'Muse'))
-           or STOP.search(engine.body(s)) for s in msgs[idx+1:]):
-        log("delivery.jsonl", chat=chat, action="ambiguous_followup")
-        return
-    old = copy.deepcopy(st.get("pending", {}))
-    if old.get("created",0) > task["ts"]:
-        return
-    if old:
-        st["pending"]["priority"] = 0
-    # No reliable sender in full-text bubbles. Never attribute a stranger's follow-up.
-    engine.install(st, dict(text=text, fp=key, sender="unknown", source="B",
-                            ts=task["ts"], priority=9))
-    p = st["pending"]
-    p["context_msgs"] = msgs[-20:]
-    version(st, task["ts"], old, "group", latest_possible(task["row"], task["ts"]))
-    # A burst already present when the mention was detected should not count
-    # as later drift. Count only new chatter after the captured preview.
-    p["behind"] = task.get("later",0)
-    if p["behind"] >= DRIFT:
-        cancel(st,now,"conversation_advanced")
-        return
-    log("fulltext.jsonl", chat=chat, count=len(msgs), source="B", hits=len(hits))
+    for idx,text,key in hits:
+        if any(topic.clarification(s) or topic.retraction(s,task.get("actor","Muse"))
+               or turns.stop(s) for s in msgs[idx+1:]):
+            log("delivery.jsonl",chat=chat,action="ambiguous_followup")
+            continue
+        if len(turns.all_pending(st)) >= turns.LIMIT:
+            log("delivery.jsonl",chat=chat,action="capacity")
+            break
+        # No sender evidence in a missed preview. Keep a separate anonymous
+        # question, never attach another member's content or address them.
+        isolated = {}
+        engine.install(isolated,dict(text=text,fp=key,sender="unknown",source="B",
+                                     ts=task["ts"],priority=9))
+        p = isolated["pending"]
+        p.update(context_msgs=msgs[-20:],thread_id=secrets.token_hex(12),chat=chat)
+        turns.push(st,p)
+        version(st,task["ts"],{},"group",latest_possible(task["row"],task["ts"]))
+        if st.get("waiting") and st["waiting"][0].get("created",0)>task["ts"]:
+            st["pending"],st["waiting"][0]=st["waiting"][0],p
+    log("fulltext.jsonl",chat=chat,count=len(msgs),source="B",hits=len(hits))

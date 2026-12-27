@@ -9,12 +9,16 @@ import sys
 
 def command(request):
     chat, reply, fp = (request[k] for k in ("chat", "reply", "fp"))
-    if not all(isinstance(v, str) and v.strip() and "\0" not in v for v in (chat, reply, fp)):
+    more = request.get("then", [])
+    if not isinstance(more,list) or len(more)>3:
+        raise ValueError("then must be a list of up to three additional group messages")
+    if not all(isinstance(v, str) and v.strip() and "\0" not in v for v in (chat, reply, fp,*more)):
         raise ValueError("chat, reply and fp are required")
     if not re.fullmatch("[0-9a-f]{32}", fp):
         raise ValueError("expected trigger.fp from the current WAKE")
     args = ["python3", "-B", "adapter/ui_lock.py", "timeout", "60", "python3", "-B",
             "adapter/listener.py", "send", chat, reply, "--fp", fp]
+    args.extend("--then="+part for part in more)
     remote = ('cd "$HOME/wuyu-desktop" && export DISPLAY=:0 '
               'XDG_RUNTIME_DIR="/run/user/$(id -u)" '
               'DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" && exec ')

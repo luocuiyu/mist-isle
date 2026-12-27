@@ -141,7 +141,7 @@ class Tests(unittest.TestCase):
             claim()
             self.fail("obsolete sticker clicked")
         result=self.sticker(fp,prepare)
-        self.assertEqual(result["result"],"no_current_event")
+        self.assertEqual(result["result"],"superseded")
         self.assertEqual(self.st()["pending"]["trigger"]["text"],"newer")
         self.assertNotIn("sending",self.st())
 
@@ -224,8 +224,10 @@ class Tests(unittest.TestCase):
         for n in range(10):
             self.rows["g"]=row(f"{n%2}: @Muse {n}",n+1,True)
             self.assertFalse(self.advance(.08))
-        e=self.advance()[0]
-        self.assertEqual({q["text"] for q in e["questions"]},{"@Muse 8","@Muse 9"})
+        batch=self.advance()
+        self.assertEqual({e["trigger"]["text"] for e in batch},{"@Muse 8","@Muse 9"})
+        for e in batch:
+            self.assertEqual({q["sender"] for q in e["questions"]},{e["sender"]})
 
     def test_bounded_coalescing(self):
         issued=[]
@@ -342,21 +344,21 @@ class Tests(unittest.TestCase):
         self.advance()
         self.assertFalse(self.send(fp,chat="g")["ok"])
 
-    def test_drift(self):
+    def test_chatter_does_not_cancel_an_explicit_question(self):
         fp=self.ask("g","甲: @Muse 问题")
         for i in range(6):
             self.rows["g"]=row("乙: "+str(i))
             self.advance(.2)
-        self.assertNotIn("pending",self.st("g"))
-        self.assertFalse(self.send(fp,chat="g")["ok"])
+        self.assertEqual(self.st("g")["pending"]["event_id"],fp)
+        self.assertTrue(self.send(fp,chat="g")["ok"])
 
     def test_withdraw_one_speaker_keeps_other(self):
-        self.ask("g","甲: @Muse 周末玩什么？")
+        first=self.ask("g","甲: @Muse 周末玩什么？")
         old=self.ask("g","乙: @Muse 天气呢？")
         self.rows["g"]=row("乙: 算了我弄好了")
         self.advance(.1)
-        event=self.advance()[0]
-        self.assertEqual([q["sender"] for q in event["questions"]],["甲"])
+        self.assertFalse(self.advance())
+        self.assertEqual(self.st("g")["pending"]["event_id"],first)
         self.assertFalse(self.send(old,chat="g")["ok"])
         self.rows["g"]=row("甲: 已经解决了")
         self.advance(.3)
@@ -527,12 +529,279 @@ class Tests(unittest.TestCase):
         self.assertFalse(self.send(fp,supersede)["ok"])
         self.assertEqual(self.st()["pending"]["trigger"]["text"],"correction")
 
-    def test_latest_six_senders_win(self):
+    def test_no_speaker_is_dropped_after_six_new_senders(self):
+        events=[]
         for i,who in enumerate(["a","b","c","d","e","f","g","a"]):
             self.rows["g"]=row(f"{who}: @Muse {i}",i+1)
-            self.advance(.06)
+            events.extend(self.advance(.06))
+        events.extend(self.advance())
+        self.assertEqual({e["sender"] for e in events},set("abcdefg"))
+        self.assertEqual(len({e["trigger"]["fp"] for e in events}),len(events))
+        for e in events:
+            self.assertEqual({q["sender"] for q in e["questions"]},{e["sender"]})
+
+    def test_two_members_both_complete_in_reverse_order(self):
+        first=self.ask("g","Alex: @Muse 早上好")
+        second=self.ask("g","乙: @Muse 读书会几点开始？")
+        self.assertNotEqual(first,second)
+        self.assertFalse(self.send(chat="g")["ok"])
+        self.assertTrue(self.send(second,chat="g")["ok"])
+        self.assertEqual(self.st("g")["pending"]["sender"],"Alex")
+        self.assertFalse(self.send(chat="g")["ok"])
+        self.assertTrue(self.send(first,chat="g")["ok"])
+        self.assertEqual(self.st("g")["receipts"],[second,first])
+        self.assertFalse(self.send(first,chat="g")["ok"])
+
+    def test_orphaned_group_claim_cannot_be_retried_by_old_worker(self):
+        a=self.ask("g","甲: @Muse 问题一")
+        b=self.ask("g","乙: @Muse 问题二")
+        with d.transaction() as (states,_,roles):
+            states["g"]["sending"]=dict(id=a,content="maybe sent",ts=self.now,ttl=95)
+        self.assertTrue(self.send(b,chat="g")["ok"])
+        self.assertFalse(self.send(a,chat="g")["ok"])
+        self.assertFalse(self.st("g").get("pending"))
+        self.assertNotIn(a,self.st("g")["receipts"])
+        self.assertEqual(self.st("g")["last_drop"],"unconfirmed")
+
+    def test_badge_lag_cannot_reissue_an_unchanged_mention(self):
+        a=self.ask("g","甲: @Muse 你好")
+        self.rows["g"]=row("甲: @Muse 你好",1,True)
+        self.assertFalse(self.advance(.1))
+        self.assertFalse(self.advance())
+        self.assertEqual(self.st("g")["pending"]["event_id"],a)
+
+    def test_identical_buried_mention_is_not_the_visible_speakers(self):
+        self.rows["g"]=row("甲: @Muse 早",2,True)
+        self.advance(.1)
+        with d.transaction() as (states,_,roles):
+            st=states["g"]
+            d.recover(st,"g",st["recovery"],["@Muse 早","@Muse 早"],self.now)
         events=self.advance()
-        self.assertEqual([q["sender"] for q in events[0]["questions"]],list("cdefga"))
+        self.assertEqual(len(events),2)
+        self.assertEqual({e["reply_target"] for e in events},{None,"甲"})
+        self.assertEqual(len({e["trigger"]["fp"] for e in events}),2)
+
+    def test_bare_at_replied_before_media_can_still_see_the_question(self):
+        self.rows["g"]=row("甲: @Muse",1)
+        self.advance(.1)
+        first,=self.advance(1.55)
+        self.assertTrue(self.send(first["trigger"]["fp"],chat="g")["ok"])
+        self.now=time.time()
+        self.rows["g"]=row("甲: [图片]",2)
+        self.advance(.1)
+        self.rows["g"]=row("甲: 你觉得这张照片的颜色怎么样",3)
+        self.advance(.1)
+        second,=self.advance()
+        self.assertEqual(first["thread_id"],second["thread_id"])
+        self.assertEqual(second["reply_input"]["action"],"clarify")
+        self.assertEqual(second["reply_target"],"甲")
+
+    def test_new_speaker_during_navigation_cannot_cancel_claim(self):
+        fp=self.ask("g","甲: @Muse 你好")
+        def during(guard):
+            self.rows["g"]=row("乙: @Muse 你好",2)
+            guard()
+            return True,"sent"
+        self.assertTrue(self.send(fp,during,"g")["ok"])
+        self.now=time.time()
+        event,=self.advance()
+        self.assertEqual(event["sender"],"乙")
+        self.assertFalse(event["supersedes"])
+
+    def test_two_distinct_questions_and_correct_latest_only(self):
+        a=self.ask("g","甲: @Muse 明天几点开会？")
+        b=self.ask("g","甲: @Muse 今天吃什么？")
+        self.rows["g"]=row("甲: 更正一下，明天吃什么？",3)
+        self.advance(.1)
+        edited,=self.advance()
+        self.assertEqual(edited["supersedes"],b)
+        self.assertFalse(self.send(b,chat="g")["ok"])
+        self.assertTrue(self.send(a,chat="g")["ok"])
+        self.assertTrue(self.send(edited["trigger"]["fp"],chat="g")["ok"])
+
+    def test_bare_mention_media_and_unpunctuated_followup(self):
+        for i,msg in enumerate(["甲: @Muse","甲: [图片]","乙: 哈哈","丙: 吃饭没",
+                                "甲: 你觉得这张照片的颜色怎么样"]):
+            self.rows["g"]=row(msg,i+1)
+            self.assertFalse(self.advance(.22))
+        event,=self.advance()
+        self.assertEqual(event["reply_target"],"甲")
+        self.assertEqual(event["context_msgs"],["@Muse","[图片]","你觉得这张照片的颜色怎么样"])
+        self.assertIn("乙: 哈哈",event["background_msgs"])
+        self.assertEqual(event["reply_input"]["action"],"clarify")
+        self.assertEqual(event["latest_related_content"],"你觉得这张照片的颜色怎么样")
+
+    def test_other_speaker_does_not_break_followup_chain(self):
+        a=self.ask("g","甲: @Muse 这个呢")
+        b=self.ask("g","乙: @Muse 来啦")
+        self.rows["g"]=row("甲: 它看起来好吃吗",3)
+        self.advance(.1)
+        event,=self.advance()
+        self.assertEqual(event["supersedes"],a)
+        self.assertTrue(self.send(b,chat="g")["ok"])
+        self.assertEqual(event["latest_related_content"],"它看起来好吃吗")
+
+    def test_stop_only_affects_speaker_not_group(self):
+        a=self.ask("g","甲: @Muse 有空吗")
+        b=self.ask("g","乙: @Muse 你好")
+        self.rows["g"]=row("丙: 他说的是不要回复这句话",3)
+        self.advance(.1)
+        self.rows["g"]=row("乙: 不要回复",4)
+        self.advance(.1)
+        self.assertFalse(self.send(b,chat="g")["ok"])
+        self.assertTrue(self.send(a,chat="g")["ok"])
+        self.assertFalse(self.st("g").get("muted"))
+
+    def test_continuous_is_per_person_renewal_and_closing(self):
+        a=self.ask("g","甲: @Muse 开启连续对话")
+        b=self.ask("g","乙: @Muse 开启连续对话")
+        sessions=self.st("g")["sessions"]
+        self.assertTrue(self.send(a,chat="g")["ok"])
+        renewed=self.st("g")["sessions"]
+        self.assertGreater(renewed["甲"],sessions["甲"])
+        self.assertEqual(renewed["乙"],sessions["乙"])
+        self.now=time.time()
+        self.rows["g"]=row("丙: @Muse 你好",3)
+        self.advance(.1)
+        third,=self.advance()
+        self.assertEqual(third["context_read"],6)
+        self.assertFalse(third["continuous"])
+        self.rows["g"]=row("甲: 不带提及也能听见吗",4)
+        self.advance(.1)
+        turn,=self.advance()
+        self.assertTrue(turn["continuous"])
+        self.assertEqual(turn["context_read"],15)
+        self.rows["g"]=row("甲: 停止连续对话",5)
+        self.advance(.1)
+        close,=self.advance()
+        self.assertTrue(close["continuous_stop"])
+        self.assertEqual(list(self.st("g")["sessions"]),["乙"])
+        self.assertTrue(self.send(b,chat="g")["ok"])
+        self.rows["g"]=row("甲: 这句不唤醒",6)
+        self.advance(.1)
+        self.assertFalse(self.advance())
+        self.advance(301)
+        self.assertNotIn("sessions",self.st("g"))
+
+    def test_legacy_continuous_and_two_line_turn(self):
+        with d.transaction() as (states,_,roles):
+            states["g"]["continuous"]=dict(sender="甲",until=self.now+300)
+        a=self.ask("g","甲: 这周的书单呢？")
+        self.rows["g"]=row("甲: 把书名都列出来",2)
+        self.advance(.1)
+        e,=self.advance()
+        self.assertEqual(e["supersedes"],a)
+        self.assertEqual([q["text"] for q in e["questions"]],["这周的书单呢？","把书名都列出来"])
+        self.assertEqual(e["context_read"],15)
+
+    def test_native_mention_only_once_in_a_batch(self):
+        fp=self.ask("g","甲: @Muse 你在吗")
+        with patch.object(sender.group_reply,"send",return_value=(True,"sent")) as mention, \
+             patch.object(sender.listener,"checked_text",return_value=(True,"sent")) as plain:
+            result=sender.deliver("g","@甲 你好",fp,extra=["@甲 你在干嘛"])
+        self.assertTrue(result["completed"])
+        self.assertEqual(result["parts_confirmed"],2)
+        self.assertEqual(mention.call_args.args[:3],("g","甲","你好"))
+        self.assertEqual(plain.call_args.args[:2],("g","你在干嘛"))
+        self.assertTrue(d.echo(self.st("g"),"@甲 你好",0,time.time()))
+        self.assertTrue(d.echo(self.st("g"),"你在干嘛",0,time.time()))
+        self.assertFalse(self.send(fp,chat="g")["ok"])
+
+    def test_partial_delivery_never_repeats_first_mention(self):
+        fp=self.ask("g","甲: @Muse 聊聊天")
+        with patch.object(sender.group_reply,"send",return_value=(True,"sent")), \
+             patch.object(sender.listener,"checked_text",return_value=(False,"unknown")):
+            result=sender.deliver("g","你好",fp,extra=["第二条"])
+        self.assertEqual(result["parts_confirmed"],1)
+        self.assertFalse(result["completed"])
+        self.assertFalse(self.send(fp,chat="g")["ok"])
+
+    def test_auto_notes_written_only_after_confirmed_reply(self):
+        fp=self.ask(msg="我喜欢抹茶")
+        self.assertFalse(self.send(fp,lambda guard:(False,"unknown"))["ok"])
+        self.assertEqual(d.chat_memory.manage(self.home,"me","owner","list")["notes"],[])
+        fp=self.ask(msg="我喜欢乌龙茶")
+        self.assertTrue(self.send(fp)["ok"])
+        self.assertEqual(d.chat_memory.manage(self.home,"me","owner","list")["notes"],["我喜欢乌龙茶"])
+
+    def test_memory_switch_survives_coalesced_preference(self):
+        self.rows["me"]=row("关闭自动记忆",1)
+        self.assertFalse(self.advance(.1))
+        self.rows["me"]=row("我喜欢绿茶",2)
+        self.assertFalse(self.advance(.1))
+        e,=self.advance()
+        self.assertEqual(e["chat_memory"]["action"],"context")
+        self.assertTrue(self.send(e["trigger"]["fp"])["ok"])
+        book=d.chat_memory.manage(self.home,"me","owner","list")
+        self.assertFalse(book["auto_enabled"])
+        self.assertEqual(book["notes"],[])
+        self.rows["me"]=row("开启自动记忆",3)
+        self.advance(.1)
+        self.assertEqual(self.advance()[0]["chat_memory"]["action"],"auto_on")
+
+    def test_private_memory_commands_in_a_burst_apply_once_in_order(self):
+        for count,msg in enumerate(("记住：喜欢绿茶","记住：喜欢红茶","忘记：喜欢绿茶"),1):
+            self.rows["me"]=row(msg,count)
+            self.assertFalse(self.advance(.1))
+        e,=self.advance()
+        self.assertEqual(e["chat_memory"]["action"],"forgotten")
+        self.assertEqual(d.chat_memory.manage(self.home,"me","owner","list")["notes"],["喜欢红茶"])
+
+    def test_queue_query_cannot_consume_or_confirm_a_task(self):
+        a=self.ask("g","甲: @Muse 第一件")
+        b=self.ask("g","乙: @Muse 第二件")
+        self.assertEqual(len(poll.queue_status("g")["pending"]),2)
+        self.assertFalse(poll.queue_status("无权限")["ok"])
+        self.assertTrue(self.send(a,chat="g")["ok"])
+        self.rows["g"]=row("乙: 算了",3)
+        self.advance(.1)
+        result=poll.queue_status("g")
+        self.assertFalse(result["pending"])
+        self.assertEqual({r["event_id"]:r["action"] for r in result["recent"]},
+                         {a:"confirmed",b:"cancelled"})
+
+    def test_twenty_simultaneous_questions_and_unrelated_chatter(self):
+        batch=[]
+        for i in range(20):
+            self.rows["g"]=row(f"成员{i}: @Muse 一样的问题？",i+1)
+            batch.extend(self.advance(.025))
+        batch.extend(self.advance())
+        for i in range(22):
+            self.rows["g"]=row(f"路人: 哈哈{i}",i+21)
+            self.assertFalse(self.advance(.02))
+        self.assertEqual(len(batch),20)
+        self.assertEqual(len(set(e["reply_target"] for e in batch)),20)
+        for e in batch[::-1]:
+            self.assertTrue(self.send(e["trigger"]["fp"],chat="g")["ok"])
+        self.assertFalse(self.st("g").get("pending"))
+
+    def test_native_prefix_is_added_only_by_sender_tool(self):
+        m=sender.group_reply
+        self.assertEqual(m.split_reply("甲","@甲 你好；你在干什么"),["你好；你在干什么"])
+        self.assertEqual(m.split_reply("甲","你好\n@甲 干嘛呢"),["你好\n干嘛呢"])
+        for who in ("all","所有人","unknown","甲\n乙","@Muse"):
+            with self.assertRaises(m.MentionError):
+                m.split_reply(who,"你好")
+        with patch.object(m.subprocess,"check_output",side_effect=[b"1",b"2","@甲乙".encode(),b"2"]):
+            with self.assertRaisesRegex(m.MentionError,"mention_name_mismatch"):
+                m._copied_target(SimpleNamespace(_xdotool=lambda *args:None),"甲")
+        with patch.object(m.subprocess,"check_output",return_value=b"1"):
+            with self.assertRaisesRegex(m.MentionError,"mention_copy_not_fresh"):
+                m._copied_target(SimpleNamespace(_xdotool=lambda *args:None),"甲")
+
+    def test_poke_has_sender_and_never_eclipses_current_question(self):
+        self.rows["g"]=row('"甲" 拍了拍 "Muse"')
+        self.advance(.1)
+        event,=self.advance()
+        self.assertEqual(event["sender"],"甲")
+        self.rows["g"]=row("甲: @Muse 你在干嘛")
+        self.advance(.1)
+        new,=self.advance()
+        self.assertEqual(new["supersedes"],event["trigger"]["fp"])
+        self.rows["g"]=row('"甲" 拍了拍 "Muse"')
+        self.advance(.1)
+        self.assertFalse(self.advance())
+        self.assertEqual(self.st("g")["pending"]["event_id"],new["trigger"]["fp"])
 
     def test_outside_list(self):
         with patch.object(poll,"sample",return_value={"outside":row("private")}):
@@ -557,8 +826,9 @@ class Tests(unittest.TestCase):
         self.assertNotIn("pending",self.st("g"))
         self.rows["g"]=row("甲: 回答我",3)
         self.advance()
-        self.assertEqual(self.advance()[0]["latest_related_content"],"回答我")
-        self.assertTrue(self.send(chat="g")["ok"])
+        follow,=self.advance()
+        self.assertEqual(follow["latest_related_content"],"回答我")
+        self.assertTrue(self.send(follow["trigger"]["fp"],chat="g")["ok"])
         self.rows["g"]=row("甲: 还在吗",4)
         self.advance()
         self.assertFalse(self.advance())

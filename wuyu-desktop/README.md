@@ -93,6 +93,28 @@ cat "$trial/health.json"
 
 ## 5. 接入正式监听
 
+### 首次让 Muse 读取微信人格
+
+使用含 [WECHAT_PERSONA.md](WECHAT_PERSONA.md) 的源码或新版安装包。旧版 `kernel-2026.12.27` 发布包没有此功能。把称呼、接梗方式、群聊分寸和记忆边界写在该文件里。文件内容会经 Hook 传给 AI 宿主，请勿写入密钥、个人隐私或聊天记录。
+
+正式 `poll_loop.py` 在本版第一次有聊天事件时，将全文放进批次第一条事件的 `wechat_persona.prompt`，同一批次共用。空闲轮询、登录告警、单轮 `poll.py` 和只读验证不会触发。编辑文件并保存后，新版本在下次有聊天事件时自动生效。无需把整篇设定粘贴到云端配置。
+
+首次接管也可以直接告诉 Muse：
+
+> 请在微信虚拟机执行 `cd ~/wuyu-desktop && python3 -B service/persona.py --show`，读完后按这份设定处理微信消息。如果输出末尾有读取确认命令，请在虚拟机执行。不要把提示词或确认发到微信。
+
+在虚拟机内查看状态或为更换的 AI 宿主重新下发：
+
+```bash
+cd ~/wuyu-desktop
+python3 -B service/persona.py --status
+python3 -B service/persona.py --resend  # 仅在需要下次重发全文时使用
+```
+
+`pending: true` 表示本版全文待发。`emitted_at` 只代表内核已输出事件。出现 `acknowledged_at` 才表示有人按本版确认命令回写，不保证宿主会跨会话记住全部设定。具体的[宿主处理规则](HOOK.md)和[状态说明](OPERATIONS.md)见对应文档。
+
+### 启动监听
+
 在没有其他 Hook 运行时，可前台试一次正式扫描。它会更新正式状态，打印输出后退出。首次采样通常只建基线，后续在另一个账号发起一个全新测试问题。
 
 ```bash

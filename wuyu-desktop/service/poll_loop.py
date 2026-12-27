@@ -11,6 +11,7 @@ def main():
     os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
     os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
     from poll import tick, STATE, lock, log
+    from persona import emit
     STATE.mkdir(exist_ok=True, parents=True)
     end = time.monotonic()+49
     scans = 0
@@ -33,7 +34,7 @@ def main():
                     time.sleep(.5)
                 scans += 1
                 if outcome.startswith("WAKE "):
-                    print(outcome,flush=True)
+                    emit(outcome)
                     return
                 time.sleep(max(0,t+.25-time.monotonic()))
     except TimeoutError:

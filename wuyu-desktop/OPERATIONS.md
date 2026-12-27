@@ -25,6 +25,9 @@
 | `engine_state.json` | 每个会话的快照、待回复项、当前发送意图及去重状态 |
 | `pending.json` | 待回复项的镜像，供检查使用 |
 | `health.json` | 正式模式的读取失败计数，或验证模式的心跳 |
+| `persona.json` | 当前提示词版本、最近一次全文输出和可选的读取确认时间。只记录版本和时间，不存聊天或提示词正文 |
+
+人格文件是安装目录的 `WECHAT_PERSONA.md`，使用 UTF-8，大小上限 16 KiB。缺失、空白、编码有误、过大或锁忙时，本轮仍传递原消息。原有 Hook 需要透传完整事件数组。若长期只有输出时间而没有确认，请检查宿主是否接收了 `wechat_persona`，也可以让 Muse 直接在 VM 上运行 `python3 -B service/persona.py --show`。版本按去除首尾空白的正文计算。进程在输出后、写状态前中断时，下一批可能再次收到全文。多个宿主共用同一 VM 状态时，共用这个下发标记。
 
 判断回复慢在哪里时，先用事件版本关联预览、决策和发送记录。决策到发送登记之间包含宿主调度、模型生成、SSH 与窗口等待，不能全部算成模型推理时间。日志会包含聊天内容，请限制访问，按需清理。提交问题前只保留必要的时间、错误类型和脱敏字段。
 
@@ -47,7 +50,7 @@
 
 ```bash
 (cd adapter && python3 -B -m unittest test_listener)
-(cd service && python3 -B -m unittest test_group_trigger test_dispatch test_config)
+(cd service && python3 -B -m unittest discover)
 bash -n examples/wuyu-desktop-watch.sh
 python3 -B examples/reply.py < examples/reply.example.json
 ```

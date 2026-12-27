@@ -52,12 +52,14 @@ def fresh(chat):
 
 def _echo_record(claim, now):
     record = dict(ts=now, content=claim["content"])
+    if "voice_click" in claim:
+        record.update(voice_click=claim["voice_click"], voice_seconds=claim["voice_seconds"])
     if claim.get("sticker"):
         record["sticker"] = True
     return record
 
 
-def check_row(chat, fp, active=False, *, quick=False):
+def check_row(chat, fp, active=False, *, quick=False, voice_click=False):
     # Commit any newer messages even when the current worker must abort.
     start = time.time()
     row = fresh(chat)
@@ -74,6 +76,10 @@ def check_row(chat, fp, active=False, *, quick=False):
             # This function only runs with the exclusive UI lock. A different
             # claim can only outlive its worker here, never a concurrent click.
             result = validate(st,roles[chat],fp,now,active,before_lock=not active)
+            if voice_click:
+                if not active or "voice_seconds" not in st.get("sending", {}):
+                    raise Rejected("claim_lost")
+                st["sending"]["voice_click"] = now
             if quick and not turns.can_ack(st,turns.find(st,fp),cfg,chat,now):
                 raise Rejected("ping_changed")
             if not active and st.get("sending"):
@@ -110,6 +116,10 @@ def finish(chat, event_id, confirmed, reason, **diagnostics):
             st["receipts"] = (st.get("receipts",[])+[event_id])[-64:]
             if p:
                 who = p.get("sender")
+                if (roles.get(chat) in ("owner", "trusted", "ordinary")
+                        and sending.get("voice_click") and not p.get("voice_repeat")):
+                    # Only a confirmed private voice permits one explicit repeat request.
+                    st["recent_voice"] = dict(ts=now, role=roles[chat], request=p["trigger"]["text"][:300])
                 ctx = st.get("mentions",{}).get(who)
                 if ctx and ctx["thread_id"] == p.get("thread_id"):
                     ctx["answered"] = True
@@ -237,8 +247,8 @@ def deliver(chat, payload, fp=None, kind="send", transport=None, extra=(), *, qu
             waiting_for_ui = False
             if voice_seconds is not None and deadline(p) - time.time() <= reserve:
                 raise Rejected("insufficient_time")
-            def guard():
-                check_row(chat,event_id,started,quick=quick)
+            def guard(*, voice_click=False):
+                check_row(chat,event_id,started,quick=quick,voice_click=voice_click)
 
             if quick:
                 # Do not open a different chat just to send an acknowledgement.
@@ -266,6 +276,8 @@ def deliver(chat, payload, fp=None, kind="send", transport=None, extra=(), *, qu
                                          ttl=150 if kind=="voice" else 95)
                     if sticker:
                         st["sending"]["sticker"] = True
+                    if voice_seconds is not None:
+                        st["sending"]["voice_seconds"] = voice_seconds
                     log("delivery.jsonl",chat=chat,action="sending",event_id=event_id,
                         source="local_ping" if quick else "worker",prepare=round(now-received,3),
                         age=round(now-p["created"],3),kind=kind,sender=p.get("sender"),

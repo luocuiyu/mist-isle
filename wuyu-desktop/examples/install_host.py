@@ -27,6 +27,10 @@ PREVIOUS = {
     HOOK: "e2b8e7a2f398c65a0a83e1cf8053a2ba42ae080fc9570d53902abeeeccf2b38f",
     "reply.py": "8703fc746f38e9b9f59fe7497b0b59b846cc6e285f439bbe1cd3a204dbfc2742",
 }
+RELEASE_3 = {
+    "voice.py": "dc194ed4eac01517ef522bc105a2b3ec720201a499281fb672cfa1de232bfcb4",
+    "reply.py": "2f8ff0276e0a35a2b0ba6940451de60802d22f95681778faa64937dc9c4decc2",
+}
 
 
 def digest(data):
@@ -84,7 +88,8 @@ def setup(home, args, report):
         old = dest.read_bytes() if dest.exists() else None
         if old != data or dest.stat().st_mode & 0o777 != 0o700:
             changes.append(name)
-        if old is not None and digest(old) not in (legacy, PREVIOUS.get(name), previous.get(name), hashes[name]):
+        if old is not None and digest(old) not in (
+                legacy, PREVIOUS.get(name), RELEASE_3.get(name), previous.get(name), hashes[name]):
             custom[name] = {"installed": digest(old), "release": hashes[name]}
     report.update(changes=changes, custom=custom)
     if custom and not args.replace_custom:

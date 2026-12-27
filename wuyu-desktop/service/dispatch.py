@@ -135,6 +135,15 @@ def echo(st, text, delta, now):
             continue
         if item.get("sticker") and sticker_preview(raw):
             return True
+        # The list uses [语音] 1" while the bubble reads 语音1"秒. Never
+        # discard an unread increment or a voice received during synthesis.
+        if "voice_seconds" in item:
+            if "voice_click" in item and 0 <= now-item["voice_click"] <= 5:
+                from send_voice import parse_voice_duration
+                seconds = parse_voice_duration(raw)
+                if raw == "[语音]" or (seconds and item["voice_seconds"]-1 < seconds <= item["voice_seconds"]+1.5):
+                    return True
+            continue
         sent = normalize(item["content"])
         lines = item["content"].splitlines()
         first_line = normalize(lines[0]) if len(lines)>1 else ""
@@ -242,6 +251,7 @@ def observe(st, chat, role, row, now, actor="Muse", participation_groups=None):
     if not group:
         if not changed or not text:
             return
+        recent_voice = st.pop("recent_voice", None)
         if STOP.search(engine.body(text)) or topic.retraction(text,actor):
             cancel(st, now, "withdrawn", chat=chat)
             return
@@ -249,6 +259,11 @@ def observe(st, chat, role, row, now, actor="Muse", participation_groups=None):
         engine.install(st, dict(text=text, fp=engine.fingerprint(chat,text),
                         sender=chat, source="A",ts=now,priority=10))
         st["pending"]["thread_id"] = previous.get("thread_id") or secrets.token_hex(12)
+        st["pending"].pop("voice_repeat", None)
+        if (recent_voice and recent_voice.get("role") == role and delta <= 1
+                and not previous and 0 <= now-recent_voice["ts"] <= 60
+                and VOICE_REPEAT.fullmatch(turns.main(text))):
+            st["pending"]["voice_repeat"] = recent_voice["request"]
         # Apply explicit private changes in arrival order. A burst can replace
         # the trigger before ready(), including a request to stop remembering.
         st["pending"].pop("memory_result",None)
@@ -351,6 +366,8 @@ def deadline(p):
 
 def expire(st, now):
     turns.migrate(st,now)
+    if st.get("recent_voice") and now-st["recent_voice"]["ts"] > 60:
+        st.pop("recent_voice",None)
     for p in turns.all_pending(st):
         if now>=deadline(p):
             cancel(st,now,"expired",p)
@@ -384,6 +401,7 @@ def sticker_mode(st, pending, memory):
 
 # Route only a direct request in the current turn. A voice bubble, a quoted
 # request, previous turns and background speakers cannot enable voice.
+VOICE_REPEAT = re.compile(r"(?:请|麻烦)?(?:再|连续|连着|重复|重新|再连续|再连着)(?:说|念|读|喊|叫|讲|来)?(?:[1-9一二三四五六七八九两]遍|一次|一回)")
 VOICE_ASK = re.compile(
     r"^(?:(?:请|你|麻烦|能不能|可以|能否|能|可不可以|帮我|给我|来|直接|再|就|试试|现在|这次|这条)[，,]?){0,6}"
     r"(?:(?:用|以|换成|改成)(?:一条|一段|个)?(?:微信|原生)?语音(?:条)?(?:来|给我)?"
@@ -400,6 +418,9 @@ def voice_requested(p):
             or (p.get("reply_input") or {}).get("action") == "clarify"):
         return False
     value = p.get("latest_related_content") or p["trigger"]["text"]
+    if (p.get("voice_repeat") and p.get("role") in ("owner","trusted","ordinary")
+            and VOICE_REPEAT.fullmatch(turns.main(value))):
+        return True
     main = re.sub(r"\s+", "", turns.main(value))
     return bool(VOICE_ASK.search(main) and not VOICE_DENY.search(main))
 
@@ -426,8 +447,13 @@ def event(chat, st, role, p=None):
         mode = "voice"
         p["sticker_mode"] = "off"
         hint = ("仅本轮明确要求原生语音时，立即将 {chat,fp,text,expires_at} 通过标准输入交给 "
-                "python3 -B ~/hooks/scripts/voice.py --send。fp=trigger.fp，text 仅含要说的话。"
+                "python3 -B ~/hooks/scripts/voice.py --send。宿主已启用后台时改用 --submit，"
+                "submitted 只表示接单。fp=trigger.fp，text 仅含要说的话。"
                 "不要查队列、查接口、单独合成、传文件或补发。过期或结果不明即停。")
+    elif role != "group":
+        hint = ("私聊按本轮问题和记忆处理。新鲜全文直接用，只有预览时按规则补读一次。"
+                "普通短聊不要查队列或日志。文字用 python3 -B ~/hooks/scripts/reply.py --send，"
+                "标准输入传 JSON {chat,fp:trigger.fp,expires_at,reply}。过期或结果不明不补发。")
     elif mode in ("ping","greeting"):
         hint = ("若为最新全文且没有补问，直接回一句自然短话，一次调用 reply.py --send。"
                 "无需查记忆、查队列、搜表情或汇报步骤。原 chat 和 trigger.fp 必须保留，"
@@ -443,6 +469,9 @@ def event(chat, st, role, p=None):
                 operation=p.get("operation"),context_read=15 if continuous else 6,delivery=hint)
     if role=="group":
         data["preview"]=latest or t["text"]
+    elif p.get("voice_repeat") and mode == "voice":
+        data["previous_voice_request"] = p["voice_repeat"]
+        data["delivery"] += "根据上次语音请求按本轮次数复述，合成一条语音，仅发一次。"
     if full and p.get("context_at"):
         data["context_at"] = p["context_at"]
     return context_read.scope(data,full or st.get("previews",[]))

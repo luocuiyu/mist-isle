@@ -67,7 +67,7 @@ def command(request):
     return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "wuyu-vm", remote]
 
 
-def batch_item(item):
+def batch_item(item, submit=False):
     """Run each helper in its own process. Only the VM serializes UI actions."""
     fp = item["fp"]
     kind = "voice" if "text" in item else "reply"
@@ -75,10 +75,15 @@ def batch_item(item):
         if kind == "voice" and "reply" in item:
             raise ValueError
         script = Path(__file__).resolve().with_name(kind + ".py")
-        proc = subprocess.run([sys.executable, "-B", str(script), "--send"],
-                              input=json.dumps(item).encode(), capture_output=True, timeout=145)
+        mode = "--submit" if submit and kind == "voice" else "--send"
+        limits = {} if kind == "voice" else {"timeout": 115}
+        proc = subprocess.run([sys.executable, "-B", str(script), mode],
+                              input=json.dumps(item).encode(), capture_output=True, **limits)
         data = json.loads(proc.stdout)
         if isinstance(data, dict) and data.get("event_id") == fp:
+            if (mode == "--submit" and proc.returncode == 0 and data.get("accepted") is True
+                    and data.get("completed") is False and data.get("result") == "submitted"):
+                return dict(event_id=fp, accepted=True, completed=False, result="submitted")
             if proc.returncode == 0 and data.get("ok") is True and data.get("completed") is True:
                 return dict(event_id=fp, ok=True, completed=True, result="confirmed")
             if proc.returncode and data.get("completed") is False:
@@ -92,7 +97,7 @@ def batch_item(item):
     return dict(event_id=fp, ok=False, completed=False, result="unconfirmed", retry_allowed=False)
 
 
-def batch(items):
+def batch(items, *, submit=False):
     from concurrent.futures import ThreadPoolExecutor
     if not isinstance(items, list) or not 1 <= len(items) <= 16:
         raise ValueError("expected 1 to 16 replies")
@@ -102,20 +107,20 @@ def batch(items):
     # Separate worker pools prevent a batch of slow syntheses from occupying
     # all text slots. Each result remains associated with the original fp.
     with ThreadPoolExecutor(max_workers=3) as texts, ThreadPoolExecutor(max_workers=2) as voices:
-        jobs = [(voices if "text" in item else texts).submit(batch_item, item) for item in items]
+        jobs = [(voices if "text" in item else texts).submit(batch_item, item, submit) for item in items]
         return [job.result() for job in jobs]
 
 
 def main(args):
     request = json.load(sys.stdin)
-    if args == ["--batch-send"]:
+    if args in (["--batch-send"], ["--batch-submit"]):
         try:
-            results = batch(request)
+            results = batch(request, submit=args == ["--batch-submit"])
         except ValueError:
             print(json.dumps(dict(ok=False, result="invalid_batch", sent=False)))
             return 2
         print(json.dumps(results))
-        return 0 if all(r["completed"] for r in results) else 1
+        return 0 if all(r["completed"] or r.get("accepted") for r in results) else 1
     if args == ["--record-wake"]:
         if not isinstance(request, list):
             return 2

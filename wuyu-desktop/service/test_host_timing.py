@@ -101,8 +101,11 @@ class HostTimingTests(unittest.TestCase):
                 if not text_ready.wait(2):
                     raise TimeoutError()
                 self.assertTrue(cmd[2].endswith("/voice.py"))
+                self.assertEqual(cmd[-1], "--send")
+                self.assertNotIn("timeout", kwargs)
             else:
                 self.assertTrue(cmd[2].endswith("/reply.py"))
+                self.assertGreater(kwargs["timeout"], 0)
                 text_ready.set()
             return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(dict(
                 event_id=item["fp"] if "text" not in item else "d"*32, ok=True, completed=True)))
@@ -115,6 +118,31 @@ class HostTimingTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reply.batch([self.request, self.request])
             self.assertEqual(run.call_count, 2)
+
+    def test_batch_submit_only_detaches_voice_and_never_claims_delivery(self):
+        voice = dict(fp="b"*32, chat="other", text="ok", expires_at=time.time()+60)
+
+        def send(cmd, **kwargs):
+            item = json.loads(kwargs["input"])
+            if "text" in item:
+                self.assertEqual(cmd[-1], "--submit")
+                self.assertNotIn("timeout", kwargs)
+                result = dict(event_id=item["fp"], accepted=True, completed=False, result="submitted")
+            else:
+                self.assertEqual(cmd[-1], "--send")
+                self.assertGreater(kwargs["timeout"], 0)
+                result = dict(event_id=item["fp"], ok=True, completed=True)
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(result))
+
+        with patch.object(reply.subprocess, "run", side_effect=send) as run, \
+                patch.object(sys, "stdin", io.StringIO(json.dumps([voice, self.request]))), \
+                patch.object(sys, "stdout", io.StringIO()) as out:
+            self.assertEqual(reply.main(["--batch-submit"]), 0)
+            self.assertEqual(run.call_count, 2)
+        submitted, confirmed = json.loads(out.getvalue())
+        self.assertEqual(submitted, dict(event_id=voice["fp"], accepted=True,
+                                         completed=False, result="submitted"))
+        self.assertEqual(confirmed, dict(event_id=self.fp, ok=True, completed=True, result="confirmed"))
 
     def test_late_text_never_starts_ssh(self):
         with patch.object(reply.subprocess, "run") as run:

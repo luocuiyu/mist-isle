@@ -12,10 +12,16 @@ import unittest
 
 EXAMPLES = Path(__file__).resolve().parents[1] / "examples"
 AUDIO = b"ID3" + bytes(range(256)) * 10
-SAY = """import os, sys
+SAY = """import os, sys, time
 from pathlib import Path
 with (Path.home() / "syntheses").open("a") as f:
     print(sys.argv[1], file=f)
+if "HOLD_TTS" in os.environ:
+    limit = time.monotonic() + 5
+    while not (Path.home() / "continue").exists():
+        if time.monotonic() > limit:
+            raise SystemExit(1)
+        time.sleep(.02)
 print("private-output")
 print("private-error",file=sys.stderr)
 if "FAIL" in os.environ:
@@ -129,10 +135,91 @@ class HostVoiceTests(unittest.TestCase):
         log = (self.home / ".wuyu/host_timing.jsonl").read_text()
         self.assertNotIn("private-", log)
         self.assertEqual([json.loads(line)["stage"] for line in log.splitlines()],
-                         ["voice_start", "tts_start", "tts_ready", "send_start", "ssh_return", "voice_end"])
+                         ["voice_start", "tts_start", "tts_finished", "tts_ready",
+                          "send_start", "ssh_return", "voice_end"])
         self.assertFalse((self.folder / "clip.mp3").exists())
         self.assertEqual(self.invoke()["result"], "already_confirmed")
         self.assertEqual(self.calls.read_text().splitlines(), ["transfer"])
+
+    def test_submit_releases_worker_but_keeps_fp_locked_until_receipt(self):
+        try:
+            result = self.invoke(args=("--submit",), success=True, HOLD_TTS="1")
+            self.assertEqual(result, dict(accepted=True, completed=False, result="submitted",
+                                          retry_allowed=False, event_id=self.fp))
+            self.assertEqual(self.invoke(args=("--submit",))["result"], "in_progress")
+            self.assertFalse(self.calls.exists())
+        finally:
+            (self.home / "continue").touch()
+        log = self.home / ".wuyu/host_timing.jsonl"
+        limit = time.monotonic() + 5
+        while time.monotonic() < limit:
+            stages = [json.loads(line) for line in log.read_text().splitlines()]
+            if any(r["stage"] == "voice_end" and r["status"] == "confirmed" for r in stages):
+                break
+            time.sleep(.02)
+        else:
+            self.fail("Background voice did not finish")
+        self.assertIn("voice_submitted", [r["stage"] for r in stages])
+        self.assertEqual(json.loads((self.folder / "receipt.json").read_bytes())["result"], "confirmed")
+        self.assertEqual(self.invoke(args=("--submit",))["result"], "already_confirmed")
+        self.assertEqual(self.calls.read_text().splitlines(), ["transfer"])
+        self.assertEqual(self.syntheses.read_text().splitlines(), [self.req["text"]])
+
+    def test_background_failure_has_terminal_evidence_and_no_implicit_retry(self):
+        self.invoke(args=("--submit",), success=True, FAIL="1")
+        log = self.home/".wuyu/host_timing.jsonl"
+        end = time.monotonic()+5
+        while time.monotonic() < end:
+            stages = [json.loads(line) for line in log.read_text().splitlines()]
+            if any(r["stage"]=="voice_end" and r["status"]=="tts_failed" for r in stages):
+                break
+            time.sleep(.02)
+        else:
+            self.fail("no terminal voice status")
+        self.assertEqual(json.loads((self.folder/"receipt.json").read_bytes())["result"], "tts_failed")
+        self.assertEqual(self.invoke(args=("--submit",))["result"], "retry_blocked")
+        self.assertFalse(self.calls.exists())
+
+    def test_busy_slots_stop_the_waiter_not_active_syntheses(self):
+        code = """
+import time, voice, sys
+with voice.synthesis_slot(voice.cache_root(), time.monotonic()+30):
+    with voice.synthesis_slot(voice.cache_root(), time.monotonic()+30):
+        real = voice.synthesis_slot
+        voice.synthesis_slot = lambda root, deadline: real(root, time.monotonic()+voice.SEND_RESERVE+.05)
+        sys.exit(voice.main(sys.argv[1:]))
+"""
+        outcome = self.invoke(inject=code)
+        self.assertEqual(outcome["result"], "expired_in_voice_queue")
+        self.assertFalse(self.calls.exists() or self.syntheses.exists())
+
+    def test_slow_synthesis_finishes_but_cannot_send_after_expiry(self):
+        # Move only the helper's clock, leaving real subprocess timeouts intact.
+        code = """
+import os, sys, time, types, voice
+elapsed = 0
+voice.time = types.SimpleNamespace(time=lambda: time.time()+elapsed,
+                                  monotonic=lambda: time.monotonic()+elapsed)
+orig = voice.subprocess.run
+def run(cmd, **kwargs):
+    global elapsed
+    if cmd[0] == sys.executable and cmd[2].endswith('/say.py'):
+        assert 'timeout' not in kwargs
+        elapsed += int(os.environ['TTS_SECONDS'])
+    return orig(cmd, **kwargs)
+voice.subprocess.run = run
+sys.exit(voice.main(sys.argv[1:]))
+"""
+        self.assertEqual(self.invoke(inject=code, TTS_SECONDS="70", success=True)["result"], "confirmed")
+        stale = dict(self.req, fp="b"*32)
+        self.assertEqual(self.invoke(stale, inject=code, TTS_SECONDS="130")["result"],
+                         "expired_after_synthesis")
+        self.assertEqual(self.calls.read_text().splitlines(), ["transfer"])
+        log = (self.home / ".wuyu/host_timing.jsonl").read_text()
+        finished = [r for r in map(json.loads, log.splitlines()) if r["stage"] == "tts_finished"]
+        self.assertEqual([r["fp"] for r in finished], [self.fp, stale["fp"]])
+        self.assertGreaterEqual(finished[0]["elapsed"], 70)
+        self.assertGreaterEqual(finished[1]["elapsed"], 130)
 
     def test_retry_needs_explicit_permission_and_same_request(self):
         self.wrapper.unlink()  # Force the SSH alias through the local fake ssh.
@@ -234,7 +321,7 @@ def run(cmd, **kwargs):
         assert 95 < kwargs['timeout'] <= 112
         raise voice.subprocess.TimeoutExpired(cmd, kwargs['timeout'])
     if 'say.py' in cmd[2]:
-        assert 0 < kwargs['timeout'] <= 50
+        assert 'timeout' not in kwargs
     return orig(cmd, **kwargs)
 voice.subprocess.run = run
 sys.exit(voice.main(sys.argv[1:]))

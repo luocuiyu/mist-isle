@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -70,6 +71,58 @@ class PersonaTests(unittest.TestCase):
         self.file.write_text("新版无摘要",encoding="utf8")
         self.assertIn("prompt",self.wake()[0]["wechat_persona"])
         self.assertNotIn("summary",self.wake()[0]["wechat_persona"])
+
+    def private(self, question="你敏感吗"):
+        now = time.time()
+        st = {}
+        for msg in ["old", question]:
+            dispatch.observe(st, "me", "owner", dict(preview=msg, unread=0, tagged=False), now)
+        e, = dispatch.ready({"me":st}, {"me":"owner"}, now+1, {"me"})
+        e.update(context_source="fulltext", context_at=now,
+                 chat_memory=dict(action="context", notes=["偏好简短回复"]))
+        return dispatch.context_read.scope(e, ["1","2","3","4","5",question])
+
+    def test_direct_requires_verified_profile_and_keeps_the_actual_message(self):
+        self.file.write_text("微信设定摘要：自然短句\n设定正文", encoding="utf8")
+        e = self.private()
+        self.raw = persona.PREFIX + json.dumps([e])
+        first, = self.wake()
+        self.assertIn("prompt", first["wechat_persona"])
+        self.assertNotIn("worker_path", first)
+        normal, = self.wake()
+        self.assertNotIn("worker_path", normal)
+        version = first["wechat_persona"]["version"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            persona.synchronize(version, self.file.read_text(), persona.status(version), version)
+        reply, = self.wake()
+        self.assertEqual(reply["worker_path"], "direct")
+        for key in ("chat","sender","trigger","expires_at","context_msgs","chat_memory","thread_id"):
+            self.assertEqual(reply[key], e[key])
+        self.assertEqual(reply["wechat_persona"], dict(version=version, summary="自然短句"))
+        self.assertEqual(reply["thread_msgs"], [{"sender":"me","text":"你敏感吗"}])
+        self.assertIn("reply.py --send", reply["delivery"])
+        record = json.loads((self.state/"delivery.jsonl").read_text().splitlines()[-1])
+        self.assertEqual(record["event_id"], e["trigger"]["fp"])
+        self.assertLess(record["bytes_after"], record["bytes_before"])
+        self.assertNotIn("敏感", str(record))
+        with patch.object(persona,"log",side_effect=OSError):
+            self.assertEqual(self.wake(), [reply])
+        self.raw = persona.PREFIX + json.dumps([e,e])
+        self.assertTrue(all("worker_path" not in v for v in self.wake()))
+
+    def test_full_payload_on_doubt(self):
+        e = self.private("你现在忙吗")
+        e["wechat_persona"] = dict(version="v", summary="自然")
+        now = time.time()
+        self.assertTrue(persona.direct_event(e, now))
+        for updates in (dict(context_source="preview"), dict(role="group"), dict(unread=2),
+                        dict(context_at=now-6), dict(reply_mode="voice"), dict(continuous=True),
+                        dict(context_msgs=["别人发的"], context_count=1), dict(sender="other"),
+                        dict(chat_memory={"action":"list"}), dict(reply_input={"action":"clarify"}),
+                        dict(thread_msgs=e["thread_msgs"]*2), dict(supersedes="a"), dict(channel="B")):
+            self.assertIsNone(persona.direct_event(dict(e, **updates), now), updates)
+        for text in ("帮我改设置", "查看记忆", "用语音说晚安", "你好\n引用 x 的消息: [图片]", "别回复了啊"):
+            self.assertFalse(persona.CHAT.fullmatch(text))
 
     def test_read_only_and_explicit_ack(self):
         self.assertIn("自然一点",self.cli("--show").stdout)

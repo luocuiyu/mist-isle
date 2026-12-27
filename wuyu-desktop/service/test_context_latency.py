@@ -21,6 +21,65 @@ def wake(*items):
     return reader.PREFIX + json.dumps(items)
 
 
+class PrivateSelection(unittest.TestCase):
+    def setUp(self):
+        self.ui, self.api = Mock(), Mock()
+        self.entries, self.row = Mock(), Mock()
+        self.entries.get_child_count.return_value = 3
+        self.ui.main_window.return_value = ("123",0,0,800,600)
+        self.ui._xdotool.return_value.stdout = "123\n"
+        self.ui.unique_entry.return_value = self.row
+        self.row.get_name.return_value = "me\n[1条] 你好吗\n20:30"
+        self.ui._bounds.side_effect = lambda node,a: (
+            (0,0,120,240) if node is self.entries else (0,30,120,40))
+        self.api.Text.get_text.return_value = ""
+        self.nodes = [(self.entries,"list","会话"),(Mock(),"text","搜索")]
+
+    def select(self):
+        with patch.object(reader.time,"sleep"):
+            return reader._select_private(self.ui, "app", self.nodes, self.api, None, "me", "你好吗")
+
+    def test_unique_foreground_matching_row_is_rechecked(self):
+        self.assertIs(self.select(), self.ui._chat.return_value)
+        self.ui._click.assert_called_once_with(self.row, self.api)
+        self.ui._chat.assert_called_once_with(self.ui._walk.return_value, "me", self.api)
+
+    def test_never_select_on_changed_or_unsafe_window(self):
+        self.ui._xdotool.return_value.stdout = "456"
+        self.assertIsNone(self.select())
+        self.ui._xdotool.return_value.stdout = "123"
+        self.api.Text.get_text.return_value = "search active"
+        self.assertIsNone(self.select())
+        self.api.Text.get_text.return_value = ""
+        self.row.get_name.return_value = "me\nnew text"
+        self.assertIsNone(self.select())
+        self.ui.unique_entry.side_effect = ValueError("ambiguous")
+        with self.assertRaises(ValueError):
+            self.select()
+        self.ui._no_foreign_draft.side_effect = ValueError("draft")
+        with self.assertRaisesRegex(ValueError,"draft"):
+            self.select()
+        self.ui._click.assert_not_called()
+
+    def test_only_authorized_single_private_turn_can_select(self):
+        st = dict(pending=dict(event_id="a",channel="A"),snapshot=dict(preview="asked"))
+        for role,cfg,extra,select in [
+                ("group",{}, {},False), ("owner",dict(prefetch_private=False),{},False),
+                ("trusted",{},dict(sending={"id":"a"}),False),
+                ("owner",{},dict(waiting=[{}]),False), ("owner",{}, {},True)]:
+            state = ({"me":dict(st,**extra)},cfg,{"me":role})
+            with patch.object(dispatch,"ui_lock",return_value=nullcontext()), \
+                    patch.object(dispatch,"transaction",return_value=nullcontext(state)), \
+                    patch.object(delivery,"validate"), patch.object(delivery,"check_row"), \
+                    patch.object(reader,"visible_tail",return_value=["changed"]) as tail:
+                result = reader.read("me","a")
+                if select:
+                    self.assertEqual(result, {"reason":"tail_mismatch"})
+                    tail.assert_called_once_with("me",6,private_preview="asked")
+                else:
+                    tail.assert_called_once_with("me",6)
+
+
 class BudgetTests(unittest.TestCase):
     def setUp(self):
         self.run = self.enter_patch(patch.object(reader.subprocess, "run"))

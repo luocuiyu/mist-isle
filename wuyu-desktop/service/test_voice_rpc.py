@@ -81,6 +81,60 @@ class VoiceRPC(unittest.TestCase):
         self.assertEqual(actions.count("confirmed"), 1)
         self.assertLess(actions.index("voice_prepared"), actions.index("sending"))
 
+    def test_voice_preview_during_confirmation_then_new_repeat_request(self):
+        request = "你用语音说一下 侯爷~"
+        self.issue(request)
+        original = self.fp
+
+        def play(chat, wav, duration, guard, expires):
+            guard(voice_click=True)
+            self.clock = time.time()
+            self.rows[chat] = row('[语音] 1"')
+            self.assertEqual(self.observe(.1), [])
+            self.assertEqual(self.observe(), [])
+            return True, "sent"
+
+        self.play.side_effect = play
+        self.assertTrue(rpc.receive(self.packet())["completed"])
+        state = d.load("engine_state.json", {})["me"]
+        self.assertFalse(state.get("pending"))
+        self.assertTrue(d.echo(state, '[语音] 1"', 0, self.clock))
+        self.assertNotIn('[语音] 1"', state["previews"])
+
+        self.clock += 28
+        repeat = self.issue("连着说三遍")
+        self.assertNotEqual(self.fp, original)
+        self.assertEqual(repeat["reply_mode"], "voice")
+        self.assertEqual(repeat["previous_voice_request"], request)
+        with patch("time.time", return_value=self.clock):
+            self.assertTrue(rpc.receive(self.packet())["completed"])
+        self.assertEqual(self.play.call_count, 2)
+        self.assertNotIn("recent_voice", d.load("engine_state.json", {})["me"])
+
+    def test_voice_preview_requires_matching_duration_click_and_no_unread(self):
+        st = dict(sending=dict(ts=10, ttl=150, content="[语音]", voice_seconds=1.5))
+        preview = '[语音] 1"'
+        self.assertFalse(d.echo(st, preview, 0, 50))
+        st["sending"]["voice_click"] = 51
+        self.assertTrue(d.echo(st, preview, 0, 52))
+        self.assertFalse(d.echo(st, preview, 1, 52))
+        self.assertFalse(d.echo(st, '[语音] 8"', 0, 52))
+        self.assertFalse(d.echo(st, preview, 0, 57))
+
+    def test_repeat_after_expiry_or_intervening_message_stays_text(self):
+        for delay, intervening in ((61, False), (2, True)):
+            with self.subTest(delay=delay):
+                with d.transaction() as (states, cfg, roles):
+                    states["me"] = dict(snapshot=self.rows["me"].copy(),
+                                        recent_voice=dict(ts=self.clock, role="owner", request="用语音说晚安"))
+                if intervening:
+                    self.rows["me"] = row("不用回复")
+                    self.observe()
+                self.clock += delay
+                event = self.issue("连着说三遍")
+                self.assertNotEqual(event["reply_mode"], "voice")
+                self.assertNotIn("previous_voice_request", event)
+
     def test_explicit_voice_only_and_legacy_has_same_policy(self):
         for text in ("@Muse 能不能用语音说早安", "你发条语音", "给我回个语音", "用语音回答"):
             self.assertTrue(d.voice_requested(dict(trigger=dict(text=text), channel="A")), text)

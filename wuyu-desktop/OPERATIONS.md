@@ -9,7 +9,7 @@
 3. `dispatch.py` 按群、发送者和问题保存独立任务，`thread_id` 标识话题，`trigger.fp` 标识这次回复。每群最多 64 个在途任务。普通问题约 0.32 秒合并，单独的 @ 或图片一般等待约 1.4 秒。15 秒内同人补问能更新自己的任务。无法确认身份的全文气泡只作背景，不能按相邻位置推断作者。
 4. `delivery.py` 先检查事件，再取得微信界面锁、读取最新状态、登记发送意图。实际发送成功后直接记录结果。另一条更新在发送过程中到达时，旧确认不会清掉新项。
 5. 普通任务的最大有效期是 120 秒。别人插话不会删除直接提问。更正、撤销和停答只作用于原发言者。群文字首条原生 @ 会使用虚拟机剪贴板核实选中昵称，重名、失焦或草稿发生变化时中止。正式发送要携带 `trigger.fp`。
-6. 每轮按会话独立处理，异常记录为 `chat_error`，其余会话继续。读取某行失败时重试一次，列表不完整时暂缓发送，防止漏掉重名会话。新问题能在旧版本占用窗口时先唤醒，发送仍需依次获取窗口锁。只能拦截未发出的旧答案，已开始的云端推理能否取消取决于宿主。单会话预览只尝试读取已经打开且标题匹配的窗口，最多用 1.8 秒带回最近 6 条全文，连续对话最多 15 条。窗口忙、超时或多会话并发时保留原来的补读方式。
+6. 每轮按会话独立处理，异常记录为 `chat_error`，其余会话继续。读取某行失败时重试一次，列表不完整时暂缓发送，防止漏掉重名会话。新问题能在旧版本占用窗口时先唤醒，发送仍需依次获取窗口锁。只能拦截未发出的旧答案，已开始的云端推理能否取消取决于宿主。单会话预读最近 6 条全文，连续对话最多 15 条。群聊只读当前窗口，最多 1.8 秒。私聊最多 3.2 秒，默认允许在前台微信无草稿、无搜索时切到名单内唯一可见且预览一致的私聊，这可能标记已读。在 `config.json` 设 `"prefetch_private": false` 可禁止自动切换。窗口忙、超时或多会话并发时按原方式补读。
 7. 重连时若预览带有可信的本地时间 `HH:MM`，按该分钟结束时间限制剩余有效期，避免积压消息从重连时再算 120 秒。时间只精确到分钟，缺失时按发现时间计算。补读发现旧提问后还有更正、撤回或停答要求，且无法核实发言者时放弃这次补答。
 
 ### 会话记忆与群聊接话
@@ -53,8 +53,9 @@ python3 -B service/chat_memory.py forget --chat '测试' --role group --note '�
 | 位置 | 记录 | 对应阶段 |
 | --- | --- | --- |
 | VM 的 `service/state/delivery.jsonl` | `context_ready`、`context_reused`、`context_fallback`、`wake_emitted` | 读到全文、复用全文、回退到预览、正式输出 WAKE。看同一事件的 `elapsed`、`reason` 和 `context_elapsed` |
+| 同上 | `worker_payload` | `path=direct` 表示设定已同步，单条私聊匹配日常短句，最近 5 秒读取的全文末条与提问一致。`bytes_before`、`bytes_after` 是精简前后事件数组的 UTF-8 字节数，不能用来推算模型耗时 |
 | Muse 的 `~/.wuyu/host_timing.jsonl` | `wake`、可选的 `worker_started` | 准备调用平台 wake、实际启动回调。没有回调就无法拆出排队耗时 |
-| 同上 | `voice_start`、`tts_start`、`tts_ready` 或 `tts_cache_hit`、`voice_end` | 语音工具启动、合成开始、音频校验通过或复用、最终结果 |
+| 同上 | `voice_start`、可选的 `voice_submitted`、`tts_start`、`tts_finished`、`tts_ready` 或 `tts_cache_hit`、`voice_end` | 语音工具启动、后台受理、合成开始与结束、音频校验通过或复用、最终结果。后台受理和合成开始两行可能交错 |
 | 同上 | `send_start`、`ssh_return` | 文字或语音开始发送、SSH 返回。此段包含传输和 VM 处理，退出码不能证明收件端已读 |
 | VM 的 `delivery.jsonl` | `voice_received`、`voice_prepared`、`voice_result` | MP3 接收校验、裁剪和转码、最终结果。只对照同一 fp 的记录 |
 | VM 的 `delivery.jsonl` | `waiting_for_send`、`send_request`、`sending`、`confirmed` | 等待过久、请求进入发送模块、已取得发送权、客户端确认。source 区分 worker 和 local_ping |
@@ -63,7 +64,7 @@ python3 -B service/chat_memory.py forget --chat '测试' --role group --note '�
 
 VM 的 `timing.jsonl` 每轮记录 `handoff_gap`（前一轮退出到本轮开始）和 `scan_gap`（跨轮两次扫描开始的间隔）。首轮、重启或缺少记录时为空。一次 49 秒的空闲轮询中会反复扫描，发现事件立即退出。看 `wake_emitted.scan_to_wake` 分析最后一次扫描到唤醒的耗时，计算首次发现到唤醒需要再对齐预览记录。`waiting_for_send` 是分发超过 20 秒还没开始发送的提醒，不能据此判断全文读取耗时。
 
-语音排查先看 `python3 -B ~/hooks/scripts/voice.py --check` 的四项结果，再按上表找缺失的阶段。合成预算最多 50 秒，发送前至少保留音频时长加 8 秒。临时缓存只给尚未操作桌面且明确允许重试的事件使用，绑定会话、原 fp、内容和截止时间。120 秒后不再复用，下次调用时清理。超时、连接中断或回执不匹配时不要补发。诊断时不要分享聊天原文、音频或密钥。
+语音排查先看 `python3 -B ~/hooks/scripts/voice.py --check` 的四项结果，再按上表找缺失的阶段。合成不设固定总时限。`expired_in_voice_queue` 表示等待合成空位时已无足够时间，`expired_after_synthesis` 表示合成结束时原事件已过期，`insufficient_time` 表示剩余时间不足，发送前至少保留音频时长加 8 秒。若两次合成都长时间没有结果，检查宿主 `say.py` 和服务端状态，勿再提交相同任务。临时缓存只给尚未操作桌面且明确允许重试的事件使用，绑定会话、原 fp、内容和截止时间。120 秒后不再复用，下次调用时清理。超时、连接中断或回执不匹配时不要补发。诊断时不要分享聊天原文、音频或密钥。
 
 ## 状态和耗时
 

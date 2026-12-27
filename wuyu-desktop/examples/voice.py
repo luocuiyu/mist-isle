@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Muse host: one versioned Fish voice reply. Read JSON from stdin, require --send."""
-from contextlib import contextmanager
+"""Muse host: --send waits for a receipt, --submit hands off a single voice job."""
+from contextlib import contextmanager, ExitStack
 import fcntl
 import hashlib
 import json
@@ -118,23 +118,39 @@ def duration(path, deadline):
     raise Failure("invalid_audio")
 
 
-def synthesize(req, path, deadline):
+@contextmanager
+def synthesis_slot(root, deadline):
+    """Bound concurrent Fish processes across batches, never kill one already running."""
+    with ExitStack() as stack:
+        while time.monotonic() + SEND_RESERVE < deadline:
+            for index in range(2):
+                try:
+                    stack.enter_context(locked(directory(root / f".slot-{index}")))
+                except Failure as exc:
+                    if str(exc) != "in_progress":
+                        raise
+                    continue
+                yield
+                return
+            time.sleep(.1)
+        raise Failure("expired_in_voice_queue")
+
+
+def synthesize(req, path):
     script = Path(os.environ.get("WUYU_FISH_SCRIPT", "~/workspace/fish-tts/say.py")).expanduser()
     if not script.is_absolute() or not script.is_file():
         raise Failure("fish_not_configured")
-    budget = min(50, deadline - time.monotonic() - SEND_RESERVE - 1)
-    if budget <= 0:
-        raise Failure("insufficient_time")
-    timing(req["fp"], "tts_start", budget=round(budget, 3))
-    # say.py owns any API retry. Do not run a second synthesis implicitly.
+    timing(req["fp"], "tts_start")
+    # Do not abort Fish based on elapsed time. Only the right to *send* expires.
+    # say.py owns provider-side retries. Never start another synthesis implicitly.
+    start = time.monotonic()
     try:
         subprocess.run([sys.executable, "-B", str(script), req["text"], str(path)],
-                       check=True, timeout=budget, stdin=subprocess.DEVNULL,
+                       check=True, stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        raise Failure("tts_timeout") from None
     except (OSError, subprocess.CalledProcessError):
         raise Failure("tts_failed") from None
+    timing(req["fp"], "tts_finished", elapsed=round(time.monotonic()-start, 3))
 
 
 def audio(req, folder, previous, deadline):
@@ -148,7 +164,10 @@ def audio(req, folder, previous, deadline):
             raise Failure("cache_unavailable")
         path = cached if reuse else Path(tmp) / "output.mp3"
         if not reuse:
-            synthesize(req, path, deadline)
+            with synthesis_slot(folder.parent, deadline):
+                synthesize(req, path)
+            if time.monotonic() >= deadline or req["expires_at"] <= time.time():
+                raise Failure("expired_after_synthesis")
         if not path.exists():
             raise Failure("invalid_audio")
         info = path.lstat()
@@ -199,7 +218,23 @@ def transfer(req, packet, timeout):
     return "unconfirmed", False
 
 
-def send(req):
+def detach(fp):
+    """Linux CLI only. Fork after taking this event's lock and checking its receipt.
+
+    No chat text or credentials in argv, no inherited tool pipes keeping the
+    Worker waiting. The child retains the flock until its final receipt.
+    """
+    if os.fork():
+        timing(fp, "voice_submitted")
+        return True
+    os.setsid()
+    with open(os.devnull, "r+b", buffering=0) as null:
+        for fd in (0, 1, 2):
+            os.dup2(null.fileno(), fd)
+    return False
+
+
+def send(req, *, submit=False):
     fp = req["fp"]
     deadline = time.monotonic() + min(120, req["expires_at"] - time.time())
     folder = directory(cache_root() / fp)
@@ -216,13 +251,24 @@ def send(req):
                 raise Failure("already_confirmed")
             if previous.get("retry_allowed") is not True:
                 raise Failure("retry_blocked")
-        content, digest, seconds = audio(req, folder, previous, deadline)
-        header = dict(chat=req["chat"], fp=fp, expires_at=req["expires_at"],
-                      size=len(content), sha256=digest)
-        packet = json.dumps(header).encode() + b"\n" + content
-        left = min(deadline - time.monotonic(), req["expires_at"] - time.time())
-        if left < seconds + SEND_RESERVE:
-            raise Failure("insufficient_time")
+        if submit and detach(fp):
+            return "submitted", False
+        if submit:
+            save(receipt, json.dumps(dict(key=key, result="submitted", retry_allowed=False)).encode())
+        try:
+            content, digest, seconds = audio(req, folder, previous, deadline)
+            header = dict(chat=req["chat"], fp=fp, expires_at=req["expires_at"],
+                          size=len(content), sha256=digest)
+            packet = json.dumps(header).encode() + b"\n" + content
+            left = min(deadline - time.monotonic(), req["expires_at"] - time.time())
+            if left < seconds + SEND_RESERVE:
+                raise Failure("insufficient_time")
+        except (Failure, OSError, ValueError) as exc:
+            if submit:
+                # No process is waiting for the exit code of a detached job.
+                reason = str(exc) if isinstance(exc, Failure) else "host_error"
+                save(receipt, json.dumps(dict(key=key, result=reason, retry_allowed=False)).encode())
+            raise
         # Record uncertainty before invoking SSH so a killed worker cannot resend.
         state = dict(key=key, sha256=digest, result="unconfirmed", retry_allowed=False)
         save(receipt, json.dumps(state).encode())
@@ -266,7 +312,7 @@ def main(args):
     fp, retry = None, False
     start = time.monotonic()
     try:
-        if args not in ([], ["--send"]):
+        if args not in ([], ["--send"], ["--submit"]):
             raise Failure("invalid_arguments")
         raw = sys.stdin.read(32769)
         if len(raw) > 32768:
@@ -279,7 +325,11 @@ def main(args):
             print(json.dumps(dict(valid=True, sent=False)))
             return 0
         timing(fp, "voice_start", remaining=round(req["expires_at"] - time.time(), 3))
-        result, retry = send(req)
+        result, retry = send(req, submit=args == ["--submit"])
+        if result == "submitted":
+            print(json.dumps(dict(accepted=True, completed=False, event_id=fp,
+                                  result="submitted", retry_allowed=False)))
+            return 0
     except Failure as exc:
         result = str(exc)
     except (OSError, ValueError, RuntimeError, OverflowError):

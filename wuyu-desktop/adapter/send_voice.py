@@ -16,6 +16,22 @@ import sys
 import time
 
 SINK = "wuyu_voice"
+_VOICE_LABEL = re.compile(
+    r'(?:\[语音\]|语音)[ \t\u00a0\u3000]*([1-9][0-9]?)[ \t\u00a0\u3000]*'
+    r'(?:秒|["″”](?:[ \t\u00a0\u3000]*秒)?)'
+)
+
+
+def parse_voice_duration(label):
+    """Parse a complete WeChat preview or AT-SPI label, never a sender or sentence."""
+    if not isinstance(label, str):
+        return None
+    match = _VOICE_LABEL.fullmatch(label.strip(" \t\u00a0\u3000"))
+    if match:
+        seconds = int(match[1])
+        if seconds <= 60:
+            return seconds
+    return None
 
 
 def run(cmd, timeout=30, check=True):
@@ -140,21 +156,29 @@ def _tail(opened):
         item = view.get_child_at_index(i)
         item.clear_cache()
         rows.append(item.get_name())
+    view.clear_cache()
+    if view.get_child_count() != count:
+        return None  # A mixed snapshot must not count as an appended bubble.
     return count, rows
 
 
 def _new_voice(before, after, dur):
+    if not before or not after or not 0 < dur <= 55:
+        return None
     count, rows = before
     new_count, tail = after
-    if not tail or new_count not in (count, count + 1):
+    if (count < 1 or new_count not in (count, count + 1)
+            or len(rows) != min(3, count) or len(tail) != min(3, new_count)):
         return None
-    if new_count == count and rows == tail:
+    # A virtualized view may shift by one without growing. Require two
+    # retained bubbles and reject a mere label change in the last row.
+    if new_count == count and (len(rows) < 3 or rows[:-1] == tail[:-1]):
         return None
     overlap = tail[:-1]
-    if overlap and rows[-len(overlap):] != overlap:
+    if not any(overlap) or rows[-len(overlap):] != overlap:
         return None
-    m = re.fullmatch(r"\[?语音\]?\s*(\d+)\s*(?:秒|[\"″”])?", (tail[-1] or "").strip())
-    return int(m[1]) if m and abs(int(m[1])-dur) <= 2 else None
+    seconds = parse_voice_duration(tail[-1])
+    return seconds if seconds is not None and dur - 1 < seconds <= dur + 1.5 else None
 
 
 def send_prepared(name, wav, dur, guard, expires):
@@ -195,19 +219,21 @@ def send_prepared(name, wav, dur, guard, expires):
             return False, "playback_failed"
         if not send_btn:
             return False, "录音界面未出现「发送语音」按钮"
-        guard()
         before = _tail(opened)
+        if not before or not before[1]:
+            return False, "voice_baseline_unavailable"
+        guard(voice_click=True)
         if expires <= time.time():
             return False, "expired"
         _checked_click(ui, opened, name, a, send_btn)
         recording = False
         until = time.monotonic()+2.5
         while time.monotonic() < until:
-            time.sleep(.15)
-            _active(ui, opened, name, a)
             duration = _new_voice(before, _tail(opened), dur)
+            _active(ui, opened, name, a)
             if duration:
                 return True, f"sent voice {duration}s"
+            time.sleep(.1)
         return False, "unconfirmed"
     finally:
         if play is not None and play.poll() is None:

@@ -10,6 +10,7 @@ import time
 PREFIX = "WAKE new_messages "
 CONTROLS = ("title", "messages", "input", "send")
 MAX_READ = 1.8
+PRIVATE_READ = 3.2
 EMIT_RESERVE = .15
 SEND_RESERVE = 5.
 
@@ -104,8 +105,43 @@ def _paths(target):
     return paths
 
 
-def visible_tail(chat, limit=6):
-    """Read only an already-visible, verified chat. A timeout cannot leave a search draft."""
+def _select_private(ui, app, nodes, a, g, chat, expected):
+    """Select only a visible, unique private row in the focused WeChat window.
+
+    Never search, type, raise a window or change a draft. A killed reader can
+    at most leave this already-authorized conversation selected.
+    """
+    from listener import Snapshot
+    lists = [n for n,role,label in nodes if role=="list" and label=="会话"]
+    if len(lists) != 1 or lists[0].get_child_count() > 300:
+        return None
+    ui._no_foreign_draft(a,nodes)
+    for n,role,label in nodes:
+        if role=="text" and label=="搜索" and a.Text.get_text(n,0,-1):
+            return None
+    win = ui.main_window()[0]
+    if ui._xdotool("getactivewindow").stdout.strip() != win:
+        return None
+    row = ui.unique_entry(lists[0],chat)
+    if row is None:
+        return None
+    x,y,w,h = ui._bounds(lists[0],a)
+    rx,ry,rw,rh = ui._bounds(row,a)
+    if not (rw>0 and rh>0 and x<=rx+rw//2<x+w and y<=ry+rh//2<y+h):
+        return None
+    row.clear_cache()
+    item = Snapshot.from_rows([row.get_name().splitlines()], {chat}).chats.get(chat)
+    if not item or item.preview != expected or ui._xdotool("getactivewindow").stdout.strip()!=win:
+        return None
+    ui._click(row,a)
+    time.sleep(.12)
+    # Verify the *new* title and message list. The old control paths may now
+    # refer to another conversation even when the row kept the same position.
+    return ui._chat(ui._walk(app,a,g),chat,a)
+
+
+def visible_tail(chat, limit=6, *, private_preview=None):
+    """Read a verified chat. Selection requires a fresh, authorized private event."""
     from dispatch import load, save
     import wxcal as ui
     a,g = ui._atspi()
@@ -120,10 +156,20 @@ def visible_tail(chat, limit=6):
                 # Only skip a costly rediscovery if all controls really belong
                 # to a different visible chat. Stale paths still get rebuilt.
                 ui._chat(nodes,current,a)
-                return []
+                if private_preview is None:
+                    return []
+                raise ValueError("private row not selected")
         target = ui._chat(nodes,chat,a)
     except Exception:
-        target = ui._chat(ui._walk(app,a,g),chat,a)
+        nodes = ui._walk(app,a,g)
+        try:
+            target = ui._chat(nodes,chat,a)
+        except Exception:
+            if private_preview is None:
+                raise
+            target = _select_private(ui,app,nodes,a,g,chat,private_preview)
+            if target is None:
+                return []
         try:
             save(cache,_paths(target))
         except Exception:
@@ -157,13 +203,23 @@ def read(chat, fp, limit=6):
     limit = _limit(limit)
     try:
         with ui_lock(.04):
-            with transaction(.1) as (states, _, roles):
+            with transaction(.1) as (states, cfg, roles):
                 if chat not in roles:
                     return {"obsolete": True}
-                validate(states.get(chat, {}), roles[chat], fp, time.time())
-            msgs = visible_tail(chat, limit)
+                st = states.get(chat, {})
+                validate(st, roles[chat], fp, time.time())
+                pending = st.get("pending") or {}
+                preview = None
+                if (roles[chat] in ("owner","trusted","ordinary") and cfg.get("prefetch_private",True) is True
+                        and pending.get("event_id")==fp and pending.get("channel")=="A"
+                        and not st.get("waiting") and not st.get("sending")):
+                    preview = (st.get("snapshot") or {}).get("preview")
+            msgs = (visible_tail(chat, limit, private_preview=preview) if preview
+                    else visible_tail(chat, limit))
             if msgs:
                 check_row(chat, fp)
+                if preview and msgs[-1].strip() != preview.strip():
+                    return {"reason": "tail_mismatch"}
                 return {"messages": msgs[-limit:]}
             return {"reason": "not_visible_or_changed"}
     except Rejected as exc:
@@ -211,9 +267,10 @@ def enrich(outcome, budget, log):
             _record(log, event, start, "context_fallback", reason="budget")
             return outcome
         # Keep chat identifiers off the command line. Kill only this read on timeout.
+        cap = PRIVATE_READ if event.get("role") in ("owner","trusted","ordinary") else MAX_READ
         proc = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve())],
                               input=json.dumps([event["chat"], event["trigger"]["fp"], limit]),
-                              text=True, capture_output=True, check=True, timeout=min(MAX_READ,available))
+                              text=True, capture_output=True, check=True, timeout=min(cap,available))
         data = json.loads(proc.stdout)
         if data.get("obsolete"):
             _record(log, event, start, "context_obsolete", reason="event_changed")

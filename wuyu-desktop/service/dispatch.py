@@ -316,6 +316,18 @@ def expire(st, now):
             cancel(st, now, "unconfirmed")
 
 
+def sticker_mode(st, pending, memory):
+    """Keep short-lived invitations and operational replies on their usual route."""
+    if (pending["channel"] == "ambient" or pending["reply_input"].get("action") == "clarify"
+            or memory.get("action") != "context"):
+        return "off"
+    recent = [st.get("last_self_send"), *st.get("echoes", [])]
+    if any(item and item.get("sticker") and 0 <= pending["created"]-item["ts"] < MAX_AGE
+           for item in recent):
+        return "on_request"
+    return "optional"
+
+
 def event(chat, st, role):
     p = st["pending"]
     t = dict(p["trigger"], fp=p["event_id"])
@@ -327,9 +339,11 @@ def event(chat, st, role):
             questions.pop(item["sender"], None)
             questions[item["sender"]] = item["text"]
     latest = p.get("latest_related_content")
+    memory = chat_memory.context(STATE, chat, role, t["sender"], latest or t["text"],
+                                 source="followup" if latest else t["source"])
+    p["sticker_mode"] = sticker_mode(st, p, memory)
     return dict(chat=chat, role=role, **st["snapshot"], trigger=t, sender=p["sender"],
-                chat_memory=chat_memory.context(STATE, chat, role, t["sender"], latest or t["text"],
-                                                source="followup" if latest else t["source"]),
+                chat_memory=memory, sticker_mode=p["sticker_mode"],
                 questions=[dict(sender=k,text=v) for k,v in list(questions.items())[-6:]],
                 latest_related_content=p.get("latest_related_content"),
                 priority=p["priority"], channel=p["channel"], due_at=p["due_at"],
@@ -337,8 +351,8 @@ def event(chat, st, role):
                 reply_input=p["reply_input"], followup=p.get("followup"),
                 context_msgs=full or st.get("previews", []),
                 context_source="fulltext" if full else "preview",
-                delivery="发送时在 listener.py send <chat> <text> 后加 --fp <trigger.fp>。"
-                         "仅处理当前版本，过期则停止。成功已自动回写。")
+                delivery="文字用 listener.py send，原生表情按 sticker_mode 用宿主 sticker.py 搜图后看图选一张。"
+                         "各命令都带原 chat 和 --fp <trigger.fp>，只发一种。过期就停，成功自动回写。")
 
 
 def rank(e):

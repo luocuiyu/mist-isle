@@ -70,6 +70,8 @@ def _guard(chat, fp):
     if fp is not None:
         if not fp:
             raise StickerError("invalid_fp")
+        with d.transaction() as (states, _, roles):
+            delivery.sticker_allowed(states.get(chat, {}), roles.get(chat), fp, time.time())
         delivery.check_row(chat, fp)
     else:
         if chat not in d.config()[1]:
@@ -147,5 +149,7 @@ def cli(command, argv):
     except Exception as exc:
         detail = str(exc) if isinstance(exc, (StickerError, delivery.Rejected)) else type(exc).__name__
         reply = dict(ok=False, result=detail, completed=False)
+        if not sending:
+            reply["fallback_allowed"] = delivery.can_fallback(opts.chat,opts.fp,detail)
     print(json.dumps(reply, ensure_ascii=False))
     return 0 if reply["ok"] else 1

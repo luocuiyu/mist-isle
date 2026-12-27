@@ -55,6 +55,11 @@ def matches(image, references):
     return False
 
 
+def loaded(tile):
+    from PIL import ImageStat
+    return max(ImageStat.Stat(tile).stddev) >= 12
+
+
 def sheet(tiles):
     from PIL import Image, ImageDraw
     cols = min(5, len(tiles))
@@ -243,9 +248,30 @@ class Panel:
         x,y,w,h = box
         pos = str(x+w//2),str(y+h//2)
         info = self.ui._xdotool("mousemove", *pos, "getmouselocation", "--shell").stdout
-        if "WINDOW="+self.popup_id not in info.splitlines():
+        if not self._on_tile(info, pos):
             raise StickerError("popup_obscured")
         return pos
+
+    def _on_tile(self, info, pos):
+        return {"X="+pos[0], "Y="+pos[1], "WINDOW="+self.popup_id}.issubset(info.splitlines())
+
+    def _click_state(self, pos, changed):
+        # Diagnose a missed click before closing the popup. No chat content,
+        # window titles or screenshots are written to the delivery log.
+        status = {"tail_changed":changed}
+        try:
+            info = self.ui._xdotool("getmouselocation","--shell").stdout
+            status["on_tile"] = self._on_tile(info,pos)
+            self.root.clear_cache()
+            status["popup_visible"] = self.root.get_state_set().contains(self.a.StateType.SHOWING)
+            self.app.clear_cache()
+            status["other_popup"] = any(
+                n.get_role_name()=="filler" and n != self.root
+                and n.get_state_set().contains(self.a.StateType.SHOWING)
+                for n in (self.app.get_child_at_index(i) for i in range(self.app.get_child_count())))
+        except Exception:
+            status["probe_incomplete"] = True
+        return status
 
     def _wait_results(self):
         end = time.monotonic()+3.5
@@ -302,21 +328,33 @@ class Panel:
         return Image.frombytes(mode,(w,h),pix.get_pixels(),"raw",mode,pix.get_rowstride()).convert("RGB")
 
     def preview(self, limit):
-        from PIL import ImageStat
-        cells = self._cells(limit)
-        tiles = {}
-        for _ in range(4):
-            time.sleep(.095)
+        # WeChat fills cells out of order. Limit the sheet, not the scan.
+        cells = self._cells(LIMIT)
+        end = time.monotonic()+1.45
+        previous = {}
+        stable = {}
+        while True:
+            time.sleep(.105)
             self._check_query()
+            tiles = {}
             for i,box in cells.items():
                 tile = self._grab(box)
-                if max(ImageStat.Stat(tile).stddev) < 12:
+                if not loaded(tile):
+                    stable.pop(i, None)
                     continue
                 tiles[i] = tile
+                # Prefer results which can be identified again after reopening.
+                same = i in previous and matches(tile, [signature(previous[i])])
+                stable[i] = stable.get(i,0)+1 if same else 0
+            if sum(n >= 2 for n in stable.values()) >= limit or time.monotonic() >= end:
+                break
+            previous = tiles
         self._check_query()
         self._check_chat()
-        if not tiles or self._cells(limit) != cells:
+        if not tiles or self._cells(LIMIT) != cells:
             raise StickerError("no_stable_results")
+        preferred = sorted(tiles, key=lambda i: (stable[i] < 2, i))
+        tiles = {i:tiles[i] for i in preferred[:limit]}
         # Never authorize a loading graphic or a different result the user
         # did not see if the grid changed while the preview was being sampled.
         return {i:[signature(im)] for i,im in tiles.items()}, sheet(tiles)
@@ -335,7 +373,7 @@ class Panel:
     def _locate(self, index, refs):
         # Results are re-ranked between searches. Never select by index alone.
         cells = self._cells(LIMIT)
-        end = time.monotonic()+1.4
+        end = time.monotonic()+2.1
         while True:
             if index in cells and matches(self._grab(cells[index]), refs):
                 return index, cells[index]
@@ -347,29 +385,40 @@ class Panel:
             time.sleep(.08)
             self._check_query()
 
+    def _verify_frame(self, index, box, refs, before):
+        # A GIF may advance while AT-SPI checks the chat or we record a claim.
+        # Wait for the exact preview to recur, never accept an unseen frame.
+        end = time.monotonic()+1.35
+        while True:
+            self._check_chat()
+            self._check_query()
+            if self._tail() != before:
+                raise StickerError("chat_changed")
+            if self._cells(index).get(index) != box:
+                raise StickerError("tile_changed")
+            pos = self._point(box)
+            if matches(self._grab(box),refs):
+                return pos
+            if time.monotonic() >= end:
+                raise StickerError("tile_changed")
+            time.sleep(.035)
+
     def choose(self, index, refs, guard, claim):
         self._check_chat()
         before = self._tail()
         guard()
         self._check_query()
         index,box = self._locate(index,refs)
+        # Let Qt process the hover and load the selected sticker before we
+        # verify it. Moving onto a thumbnail and instantly clicking can miss.
         self._point(box)
-        self._check_chat()
-        self._check_query()
-        if self._cells(index).get(index) != box:
-            raise StickerError("tile_changed")
-        self._point(box)
-        if not matches(self._grab(box),refs):
-            raise StickerError("tile_changed")
+        time.sleep(.25)
+        self._verify_frame(index,box,refs,before)
         claim()
         # A claim refreshes the conversation list and writes to disk. The
         # popup could have disappeared in the meantime. Never click through it.
-        self._check_chat()
-        self._check_query()
-        self._point(box)
-        if not matches(self._grab(box),refs):
-            raise StickerError("tile_changed")
-        self.ui._xdotool("click","1")
+        pos = self._verify_frame(index,box,refs,before)
+        self.ui._xdotool("mousemove",*pos,"mousedown","1","sleep","0.07","mouseup","1")
         import delivery
         import dispatch
         for _ in range(12):
@@ -380,4 +429,4 @@ class Panel:
                 row = delivery.fresh(self.chat)
                 if row["unread"] == 0 and dispatch.sticker_preview(row["preview"]):
                     return True, "sent sticker"
-        return False, "unconfirmed"
+        return False, self._click_state(pos, after != before)

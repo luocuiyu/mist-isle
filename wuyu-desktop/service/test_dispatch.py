@@ -88,12 +88,50 @@ class Tests(unittest.TestCase):
         def prepare(chat,token,version,guard,claim):
             guard()
             self.assertNotIn("sending",self.st())
-            raise StickerError("candidate_changed")
+            raise StickerError("tile_changed")
         result=self.sticker(fp,prepare)
-        self.assertEqual(result["result"],"candidate_changed")
+        self.assertEqual(result["result"],"tile_changed")
+        self.assertTrue(result["fallback_allowed"])
         self.assertNotIn("sending",self.st())
         self.assertNotIn("echoes",self.st())
         self.assertTrue(self.send(fp)["ok"])
+
+    def test_sticker_frequency_is_per_chat_and_resets(self):
+        fp = self.ask()
+        self.assertEqual(self.st()["pending"]["sticker_mode"],"optional")
+        def click(chat, token, version, guard, claim):
+            claim()
+            return True,"sent"
+        self.assertTrue(self.sticker(fp,click)["completed"])
+        self.now = time.time()
+        self.rows.update(me=row("好耶",2),g=row("甲: @Muse 哈哈哈",1))
+        self.advance(.2)
+        batch = {e["chat"]:e for e in self.advance()}
+        self.assertEqual(batch["me"]["sticker_mode"],"on_request")
+        self.assertEqual(batch["g"]["sticker_mode"],"optional")
+        self.assertIn("sticker.py",batch["g"]["delivery"])
+        self.rows["me"]=row("开心",3)
+        self.advance(121)
+        self.assertEqual(self.advance()[0]["sticker_mode"],"optional")
+
+    def test_sticker_disabled_on_memory_and_clarification(self):
+        for text in ("查看记忆", "看下\n引用 小明 的消息：[图片]"):
+            fp = self.ask(msg=text)
+            self.assertEqual(self.st()["pending"]["sticker_mode"],"off")
+            result = self.sticker(fp,None)
+            self.assertEqual(result["result"],"sticker_disabled")
+            self.assertFalse(result["fallback_allowed"])
+            self.assertTrue(self.send(fp)["ok"])
+
+    def test_sticker_fallback_requires_same_live_event(self):
+        first=self.ask()
+        self.assertFalse(sender.can_fallback("me",first,"unconfirmed"))
+        second=self.ask(msg="changed")
+        self.assertFalse(sender.can_fallback("me",first,"tile_changed"))
+        self.assertTrue(sender.can_fallback("me",second,"no_results_or_timeout"))
+        self.assertFalse(sender.can_fallback("me",second,"draft_present"))
+        self.assertTrue(self.send(second)["ok"])
+        self.assertFalse(sender.can_fallback("me",second,"tile_changed"))
 
     def test_sticker_claim_checks_new_preview_after_search(self):
         fp=self.ask()
@@ -151,6 +189,7 @@ class Tests(unittest.TestCase):
             raise StickerError("lost_confirmation")
         result=self.sticker(fp,click)
         self.assertIn("unconfirmed",result["result"])
+        self.assertFalse(result["fallback_allowed"])
         self.assertEqual(self.st()["last_drop"],"unconfirmed")
         self.assertFalse(self.send(fp)["ok"])
         self.assertTrue(d.echo(self.st(),"[表情]",0,time.time()))
@@ -343,6 +382,7 @@ class Tests(unittest.TestCase):
                 events=json.loads(poll.tick().split(" ",2)[2])
             self.assertEqual([e["chat"] for e in events],["me","g"])
             self.assertEqual(events[-1]["channel"],"ambient")
+            self.assertEqual(events[-1]["sticker_mode"],"off")
             self.assertEqual(d.lifetime(self.st("g")["pending"]),20)
             self.rows["g"]=row("乙: @Muse 看新问题",2)
             poll.tick()

@@ -126,9 +126,17 @@ class StickerChoices(unittest.TestCase):
         self.assertFalse(data["ok"])
         self.assertFalse(data["completed"])
         self.assertEqual(data["result"], "no_stable_results")
+        self.assertTrue(data["fallback_allowed"])
         state = d.load("engine_state.json", {})["测试"]
         self.assertEqual(state["pending"]["event_id"], self.fp)
         self.assertNotIn("receipts", state)
+
+    def test_disabled_event_cannot_open_search(self):
+        with d.transaction() as (states,_,_):
+            states["测试"]["pending"]["sticker_mode"] = "off"
+        with self.assertRaisesRegex(delivery.Rejected,"sticker_disabled"):
+            stickers.search("测试","收到",self.fp)
+        self.driver.assert_not_called()
 
 
 if __name__ == "__main__":

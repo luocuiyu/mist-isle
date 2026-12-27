@@ -1,8 +1,21 @@
 # 雾屿微信内核 · 安装与使用
 
-[接入云端 AI](HOOK.md) · [配置与排障](OPERATIONS.md) · [项目主页](https://github.com/luocuiyu/mist-isle)
+[复制 Muse 提示词](https://github.com/luocuiyu/mist-isle#muse-prompts) · [接入云端 AI](HOOK.md) · [配置与排障](OPERATIONS.md) · [项目主页](https://github.com/luocuiyu/mist-isle)
 
-内核运行在微信所在的 Linux 桌面。宿主侧负责唤醒 AI、决定如何回复和管理长期记忆。只想验证能否读消息，可以先完成第 1 至 4 步，无需模型账号。
+内核运行在微信所在的 Linux 桌面，按会话保存本地笔记。宿主侧负责唤醒 AI、生成回复和同步微信设定。只想验证能否读消息，可以先完成第 1 至 4 步，无需模型账号。
+
+## 让 Muse 帮你设置
+
+完整发布包内含 `MUSE_PROMPTS.md`，离线时也能复制四段提示词。用 Git 获取源码时，提示词在项目根目录的 README.md 中。
+
+| 发给 Muse 主聊天的提示词 | 什么时候用 |
+| --- | --- |
+| [① 接入微信](https://github.com/luocuiyu/mist-isle#muse-connect) | 首次安装或升级，在专用测试群验收 |
+| [② Fish 语音](https://github.com/luocuiyu/mist-isle#muse-voice) | 可选，创建独立的语音旁聊 |
+| [③ 设定与记忆](https://github.com/luocuiyu/mist-isle#muse-memory) | 初次同步，之后同一上下文只在版本更新时重读全文 |
+| [④ Clowbot 备用通知](https://github.com/luocuiyu/mist-isle#muse-fallback) | 可选，主人私聊不可用时通过独立的 iLink 桥联系主人 |
+
+同一版设定由整批事件共享。普通回复直接用当前事件的 `chat_memory.notes`，不要每轮遍历记忆目录。新上下文缺少设定时按需补读。换 AI 时请保留 [VM 本地笔记](OPERATIONS.md#本地记忆与迁移)。语音旁聊和备用通知由 Muse 宿主单独配置。
 
 ## 1. 获取内核
 

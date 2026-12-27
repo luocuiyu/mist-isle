@@ -3,7 +3,7 @@
     {
       "chat": "测试",
       "role": "group",
-      "preview": "小明: @Muse 你好",
+      "preview": "@Muse 你好",
       "unread": 1,
       "tagged": true,
       "trigger": {
@@ -15,12 +15,41 @@
         "priority": 9
       },
       "sender": "小明",
+      "thread_id": "1234567890abcdef12345678",
+      "thread_msgs": [
+        {
+          "sender": "小明",
+          "text": "@Muse 你好",
+          "ts": 1800000000,
+          "source": "A",
+          "priority": 9
+        }
+      ],
+      "reply_target": "小明",
       "priority": 9,
       "channel": "A",
+      "operation": "ask",
+      "continuous": false,
+      "continuous_stop": false,
+      "context_read": 6,
+      "context_count": 2,
       "context_source": "preview",
       "context_msgs": [
-        "小明: @Muse 你好"
+        "@Muse 你好"
       ],
+      "background_msgs": [
+        "小林: 刚到图书馆"
+      ],
+      "wechat_persona": {
+        "version": "aabbccddeeff0011",
+        "summary": "群里按提问人分开处理，首条文字由内核原生 @。",
+        "read_on_vm": "cd ~/wuyu-desktop && python3 -B service/persona.py --show"
+      },
+      "chat_memory": {
+        "action": "context",
+        "notes": []
+      },
+      "sticker_mode": "optional",
       "questions": [
         {
           "sender": "小明",
@@ -33,7 +62,8 @@
         "action": "generate",
         "body": "@Muse 你好"
       },
-      "due_at": 1800000000.32
+      "due_at": 1800000000.32,
+      "expires_at": 1800000120
     }
   ]
 }

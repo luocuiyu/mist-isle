@@ -24,7 +24,8 @@ import turns
 
 STOP = re.compile(r"不要回复|别回复|不要回了|别回了|不用回复|停止回复")
 UI = os.environ.get("WUYU_UI_LOCK", "/tmp/wuyu-ui.lock")
-MAX_AGE = 120
+MAX_AGE = 180
+STICKER_COOLDOWN = 120
 HOLD = 0.32
 MAX_HOLD = 1.2
 
@@ -212,6 +213,10 @@ def observe(st, chat, role, row, now, actor="Muse", participation_groups=None):
         st.update(snapshot=row.copy(), scanned_at=now)
         return
     delta = row["unread"] - old["unread"]
+    if delta <= 0 and row["preview"].lstrip().startswith("[草稿]"):
+        # A transient composer preview is not an incoming turn. Keep the last
+        # actual snapshot so returning to the same chat does not wake it again.
+        return
     rising = row["tagged"] and not old["tagged"]
     changed = old["preview"] != row["preview"] or delta > 0
     st["snapshot"] = row.copy()
@@ -393,7 +398,7 @@ def sticker_mode(st, pending, memory):
             or memory.get("action") != "context"):
         return "off"
     recent = [st.get("last_self_send"), *st.get("echoes", [])]
-    if any(item and item.get("sticker") and 0 <= pending["created"]-item["ts"] < MAX_AGE
+    if any(item and item.get("sticker") and 0 <= pending["created"]-item["ts"] < STICKER_COOLDOWN
            for item in recent):
         return "on_request"
     return "optional"
@@ -454,6 +459,10 @@ def event(chat, st, role, p=None):
         hint = ("私聊按本轮问题和记忆处理。新鲜全文直接用，只有预览时按规则补读一次。"
                 "普通短聊不要查队列或日志。文字用 python3 -B ~/hooks/scripts/reply.py --send，"
                 "标准输入传 JSON {chat,fp:trigger.fp,expires_at,reply}。过期或结果不明不补发。")
+        if role=="owner" and re.search(r"文件|附件|发我|发给我|[Pp][Dd][Ff]",t["text"]):
+            hint += ("仅当主人明确要求发送指定文件、路径已核实且文件已在 VM 时，"
+                     "用 VM 的 python3 -B adapter/listener.py send-file <chat> <文件路径> --fp <trigger.fp> "
+                     "作为本轮唯一回复。用参数数组传值，不手动点窗口，结果未知不重发。")
     elif mode in ("ping","greeting"):
         hint = ("若为最新全文且没有补问，直接回一句自然短话，一次调用 reply.py --send。"
                 "无需查记忆、查队列、搜表情或汇报步骤。原 chat 和 trigger.fp 必须保留，"

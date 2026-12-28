@@ -14,10 +14,11 @@ import sys
 import tempfile
 import time
 
-from reply import timing, valid_fp
+from reply import superseded, timing, valid_fp
 
 MAX_BYTES = 4 * 1024 * 1024
 CACHE_TTL = 120
+RECEIPT_TTL = 185  # A 180-second event must not become eligible after clip expiry.
 SEND_RESERVE = 8
 REMOTE = ('cd "$HOME/wuyu-desktop" && export DISPLAY=:0 '
           'XDG_RUNTIME_DIR="/run/user/$(id -u)" '
@@ -43,7 +44,7 @@ def validate(req):
                        for v in (req["chat"], req["text"]))
             or len(req["text"]) > 300 or len(req["chat"]) > 256
             or type(req["expires_at"]) not in (float, int)
-            or not 0 < req["expires_at"] <= time.time() + 125):
+            or not 0 < req["expires_at"] <= time.time() + 185):
         raise Failure("invalid_request")
     if req["expires_at"] - time.time() <= SEND_RESERVE:
         raise Failure("insufficient_time")
@@ -77,9 +78,9 @@ def cache_root():
     # Never remove an active event. Only sweep directories owned by this tool.
     for path in root.iterdir():
         try:
-            if valid_fp(path.name) and time.time() - path.lstat().st_mtime > CACHE_TTL:
+            if valid_fp(path.name) and time.time() - path.lstat().st_mtime > RECEIPT_TTL:
                 with locked(path):
-                    if time.time() - path.lstat().st_mtime > CACHE_TTL:
+                    if time.time() - path.lstat().st_mtime > RECEIPT_TTL:
                         shutil.rmtree(path)
         except (Failure, OSError):
             continue
@@ -165,6 +166,8 @@ def audio(req, folder, previous, deadline):
         path = cached if reuse else Path(tmp) / "output.mp3"
         if not reuse:
             with synthesis_slot(folder.parent, deadline):
+                if superseded(req["fp"]):
+                    raise Failure("superseded")
                 synthesize(req, path)
             if time.monotonic() >= deadline or req["expires_at"] <= time.time():
                 raise Failure("expired_after_synthesis")
@@ -236,7 +239,9 @@ def detach(fp):
 
 def send(req, *, submit=False):
     fp = req["fp"]
-    deadline = time.monotonic() + min(120, req["expires_at"] - time.time())
+    if superseded(fp):
+        raise Failure("superseded")
+    deadline = time.monotonic() + min(180, req["expires_at"] - time.time())
     folder = directory(cache_root() / fp)
     key = hashlib.sha256(json.dumps([req["chat"], fp, req["text"], req["expires_at"]]).encode()).hexdigest()
     with locked(folder):
@@ -257,6 +262,8 @@ def send(req, *, submit=False):
             save(receipt, json.dumps(dict(key=key, result="submitted", retry_allowed=False)).encode())
         try:
             content, digest, seconds = audio(req, folder, previous, deadline)
+            if superseded(fp):
+                raise Failure("superseded")
             header = dict(chat=req["chat"], fp=fp, expires_at=req["expires_at"],
                           size=len(content), sha256=digest)
             packet = json.dumps(header).encode() + b"\n" + content

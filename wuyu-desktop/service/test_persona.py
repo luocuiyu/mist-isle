@@ -110,6 +110,19 @@ class PersonaTests(unittest.TestCase):
         self.raw = persona.PREFIX + json.dumps([e,e])
         self.assertTrue(all("worker_path" not in v for v in self.wake()))
 
+    def test_compact_task_preserves_revision_memory_and_other_speakers(self):
+        task = self.private("请查看文件")
+        task.update(supersedes="a"*32, group_request={"chat":"group"}, context_source="preview")
+        group = dict(task,role="group")
+        short, untouched = json.loads(persona.payload([task,group],True))
+        self.assertEqual(untouched, group)
+        for key in ("supersedes","trigger","context_source","context_msgs","chat_memory",
+                    "reply_input","group_request","expires_at"):
+            self.assertEqual(short[key], task[key])
+        self.assertNotIn("fp",short["thread_msgs"][0])
+        self.assertNotIn("questions",short)
+        self.assertEqual(json.loads(persona.payload([task],False)),[task])
+
     def test_full_payload_on_doubt(self):
         e = self.private("你现在忙吗")
         e["wechat_persona"] = dict(version="v", summary="自然")

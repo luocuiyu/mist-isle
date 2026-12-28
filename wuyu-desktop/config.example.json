@@ -8,5 +8,7 @@
     "测试": "group"
   },
   "verify_group": "测试",
-  "verify_members": 3
+  "verify_members": 3,
+  "owner_proactive": false,
+  "owner_host_proactive": false
 }

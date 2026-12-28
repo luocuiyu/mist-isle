@@ -193,6 +193,21 @@ with voice.synthesis_slot(voice.cache_root(), time.monotonic()+30):
         self.assertEqual(outcome["result"], "expired_in_voice_queue")
         self.assertFalse(self.calls.exists() or self.syntheses.exists())
 
+    def test_revised_voice_never_starts_fish(self):
+        event = dict(trigger=dict(fp="b"*32), supersedes=self.fp)
+        subprocess.run([sys.executable, "-B", str(self.scripts/"reply.py"), "--record-wake"],
+                       env=dict(os.environ,HOME=str(self.home)),input=json.dumps([event]),text=True,check=True)
+        self.assertEqual(self.invoke()["result"], "superseded")
+        self.assertFalse(self.calls.exists() or self.syntheses.exists())
+
+    def test_receipt_outlives_short_audio_cache(self):
+        request=dict(self.req,expires_at=time.time()+179)
+        self.assertTrue(self.invoke(request,success=True)["completed"])
+        older=time.time()-130
+        os.utime(self.folder,(older,older))
+        self.assertEqual(self.invoke(request)["result"],"already_confirmed")
+        self.assertEqual(self.calls.read_text().splitlines(),["transfer"])
+
     def test_slow_synthesis_finishes_but_cannot_send_after_expiry(self):
         # Move only the helper's clock, leaving real subprocess timeouts intact.
         code = """
@@ -210,16 +225,17 @@ def run(cmd, **kwargs):
 voice.subprocess.run = run
 sys.exit(voice.main(sys.argv[1:]))
 """
-        self.assertEqual(self.invoke(inject=code, TTS_SECONDS="70", success=True)["result"], "confirmed")
-        stale = dict(self.req, fp="b"*32)
-        self.assertEqual(self.invoke(stale, inject=code, TTS_SECONDS="130")["result"],
+        request = dict(self.req, expires_at=time.time()+179)
+        self.assertEqual(self.invoke(request,inject=code, TTS_SECONDS="130", success=True)["result"], "confirmed")
+        stale = dict(request, fp="b"*32)
+        self.assertEqual(self.invoke(stale, inject=code, TTS_SECONDS="190")["result"],
                          "expired_after_synthesis")
         self.assertEqual(self.calls.read_text().splitlines(), ["transfer"])
         log = (self.home / ".wuyu/host_timing.jsonl").read_text()
         finished = [r for r in map(json.loads, log.splitlines()) if r["stage"] == "tts_finished"]
         self.assertEqual([r["fp"] for r in finished], [self.fp, stale["fp"]])
-        self.assertGreaterEqual(finished[0]["elapsed"], 70)
-        self.assertGreaterEqual(finished[1]["elapsed"], 130)
+        self.assertGreaterEqual(finished[0]["elapsed"], 130)
+        self.assertGreaterEqual(finished[1]["elapsed"], 190)
 
     def test_retry_needs_explicit_permission_and_same_request(self):
         self.wrapper.unlink()  # Force the SSH alias through the local fake ssh.

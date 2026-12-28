@@ -31,6 +31,12 @@ RELEASE_3 = {
     "voice.py": "dc194ed4eac01517ef522bc105a2b3ec720201a499281fb672cfa1de232bfcb4",
     "reply.py": "2f8ff0276e0a35a2b0ba6940451de60802d22f95681778faa64937dc9c4decc2",
 }
+KNOWN_UPGRADES = {
+    "voice.py": {"606e54705128bd51edcaffd4a3e17d4487dfaeec55f8fc8558a417e902134a2e",
+                 "11ac5b2403ea0d1c7dfda9264d263bca23b30d766835e589cc72ec81054342b7"},
+    "reply.py": {"e0f29f95f2d7bc11d0ddf17a1174ed60b7131162ae420b973d8a2a9dfb2da319",
+                 "c3feb0fe6629a04538472ba78a6085ce08a6933f0f7d1b9e12230e88385a8e9f"},
+}
 
 
 def digest(data):
@@ -89,7 +95,8 @@ def setup(home, args, report):
         if old != data or dest.stat().st_mode & 0o777 != 0o700:
             changes.append(name)
         if old is not None and digest(old) not in (
-                legacy, PREVIOUS.get(name), RELEASE_3.get(name), previous.get(name), hashes[name]):
+                legacy, PREVIOUS.get(name), RELEASE_3.get(name), previous.get(name), hashes[name],
+                *KNOWN_UPGRADES.get(name, ())):
             custom[name] = {"installed": digest(old), "release": hashes[name]}
     report.update(changes=changes, custom=custom)
     if custom and not args.replace_custom:

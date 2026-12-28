@@ -48,6 +48,12 @@ class VoiceEvidenceTests(unittest.TestCase):
         view.get_child_count.side_effect = [2, 3]
         self.assertIsNone(voice._tail({"target": {"messages": view}}))
 
+    def test_time_separator_and_resized_viewport(self):
+        before=(8,["old","earlier","request","followup"])
+        after=(7,["request","followup","10:19",'语音1"秒'])
+        self.assertEqual(voice._new_voice(before,after,1.145),1)
+        self.assertIsNone(voice._new_voice(before,(7,["x","followup","10:19",'语音1"秒']),1.145))
+
     def test_confirmation_checks_immediately_without_a_second_click(self):
         ui, guard = MagicMock(), MagicMock()
         ui._atspi.return_value = (MagicMock(), MagicMock())

@@ -253,36 +253,114 @@ def conversations(allowlist=None):
         return "unavailable", None, type(exc).__name__
 
 
+class TextBlocked(Exception):
+    """Fixed diagnostic code. The send button has not been touched."""
+
+
+def _open_text(ui, a, g, name):
+    """Reuse only control paths, never a previous title, composer or window."""
+    from context_read import _resolve
+    from dispatch import load
+    try:
+        geometry = ui.main_window()
+        if ui._xdotool("getactivewindow").stdout.strip() == geometry[0]:
+            nodes = _resolve(ui._app(a), load("context_paths.json", {}), a)
+            target = ui._chat(nodes, name, a)
+            entries = _conversation_list(ui)
+            if entries.get_child_count() <= 300 and ui.unique_entry(entries, name) is not None:
+                ui._no_foreign_draft(a, nodes)
+                return dict(target=target, geometry=geometry)
+    except (KeyError, ValueError, TypeError, AttributeError, OSError, ui.CalibrateError, g.Error):
+        pass
+    # Qt can rebuild the chat controls while opening. Only retry discovery,
+    # never insertion or a click. Never clear an existing draft or search.
+    for attempt in range(2):
+        try:
+            return ui.open_chat(name, require_clean_composer=True)
+        except ui.CalibrateError as exc:
+            reason = str(exc)
+            if "草稿" in reason:
+                raise TextBlocked("draft_present") from exc
+            if "同名" in reason:
+                raise TextBlocked("ambiguous_chat") from exc
+            if "搜索框有其他内容" in reason:
+                raise TextBlocked("search_in_use") from exc
+            if attempt or "未就绪" not in reason:
+                raise TextBlocked("chat_unavailable") from exc
+            time.sleep(.12)
+
+
+def _compose_text(ui, a, g, opened, name, text, guard):
+    """One insert, one verified click. A slow Qt repaint cannot trigger Enter."""
+    target = opened["target"]
+    main = opened["geometry"][0]
+
+    def current():
+        nonlocal target
+        target = ui.recheck_chat(target, name, a, g)
+        if ui._xdotool("getactivewindow").stdout.strip() != main:
+            raise TextBlocked("focus_lost")
+        return a.Text.get_text(target["input"], 0, -1)
+
+    guard()
+    if current() != "":
+        raise TextBlocked("draft_present")
+    target["input"].get_component_iface().grab_focus()
+    if current() != "":
+        raise TextBlocked("draft_changed")
+    editor = target["input"]
+    if not a.EditableText.set_text_contents(editor, text):
+        raise TextBlocked("insert_failed")
+    clicked = False
+    try:
+        ready = time.monotonic() + .8
+        while True:
+            value = current()
+            if value == text and target["send"].get_state_set().contains(a.StateType.ENABLED):
+                break
+            if value not in ("", text):
+                raise TextBlocked("draft_changed")
+            if time.monotonic() >= ready:
+                raise TextBlocked("send_disabled")
+            time.sleep(.04)
+        guard()
+        if current() != text or target["input"] != editor:
+            raise TextBlocked("draft_changed")
+        if not target["send"].get_state_set().contains(a.StateType.ENABLED):
+            raise TextBlocked("send_disabled")
+        clicked = True
+        ui._click(target["send"], a)
+        until = time.monotonic()+1.6
+        while True:
+            value = current()
+            if value == "":
+                return True, "sent"
+            if value != text or time.monotonic() >= until:
+                return False, "composer_not_cleared"
+            time.sleep(.07)
+    except (ui.CalibrateError, g.Error, TextBlocked) as exc:
+        if clicked:
+            return False, "post_click_unverified"
+        raise
+    finally:
+        if not clicked:
+            try:
+                if current() == text and target["input"] == editor:
+                    a.EditableText.set_text_contents(editor, "")
+            except Exception:
+                pass  # Never touch an unverified or foreign draft.
+
+
 def checked_text(name, text, guard):
-    """Check freshness after navigation and require an exact draft for Enter fallback."""
     _ensure_env()
     import wxcal as ui
     a, g = ui._atspi()
     with ui._desktop_lock():
-        opened = ui.open_chat(name, require_clean_composer=True)
-        guard()
-        target = ui.recheck_chat(opened["target"],name,a,g)
-        opened["target"] = target
         try:
-            return ui._send_text_locked(a,g,ui.DEFAULT_STATE_DIR,name,text,opened=opened), "sent"
-        except ui.CalibrateError as exc:
-            if "草稿仍存在" not in str(exc):
-                return False, str(exc)
-        guard()
-        target = ui.recheck_chat(opened["target"],name,a,g)
-        editor = target["input"]
-        if a.Text.get_text(editor,0,-1) != text:
-            return False, "draft changed"
-        editor.get_component_iface().grab_focus()
-        if ui._xdotool("getactivewindow").stdout.strip()!=opened["geometry"][0]:
-            return False,"focus lost"
-        ui._xdotool("key","Return")
-        for _ in range(12):
-            time.sleep(.1)
-            target = ui.recheck_chat(target,name,a,g)
-            if a.Text.get_text(target["input"],0,-1)=="":
-                return True, "sent (enter)"
-        return False, "not confirmed"
+            opened = _open_text(ui, a, g, name)
+            return _compose_text(ui, a, g, opened, name, text, guard)
+        except (ui.CalibrateError, g.Error) as exc:
+            raise TextBlocked("controls_changed") from exc
 
 
 def send_text(name, text, state_dir=None, fp=None):
@@ -406,39 +484,13 @@ def send_image(name, path, guard=lambda: None):
 
 
 def send_file(name, path, guard=lambda: None):
-    """剪贴板 uri-list 粘贴发文件。"""
-    import time
-    from pathlib import Path
-
+    """Use the native file picker. Reject unknown attachments before clicking."""
+    from file_send import send, FileBlocked
     _ensure_env()
-    env = dict(os.environ)
-    uri = Path(path).resolve().as_uri() + "\r\n"
-    p = subprocess.run(["wuyu-wxcal", "open", name], capture_output=True,
-                       text=True, timeout=30, env=env)
-    if p.returncode != 0:
-        return False, (p.stderr or p.stdout or "").strip()
-    if _composer_text():
-        return False, "输入框已有草稿，已取消"
-    clip = subprocess.Popen(
-        ["xclip", "-selection", "clipboard", "-t", "text/uri-list"],
-        stdin=subprocess.PIPE, env=env)
     try:
-        clip.stdin.write(uri.encode())
-        clip.stdin.close()
-        time.sleep(0.5)
-        guard()
-        subprocess.run(["xdotool", "key", "ctrl+v"], env=env, timeout=10)
-        time.sleep(1.5)
-        guard()
-        subprocess.run(["xdotool", "key", "Return"], env=env, timeout=10)
-        time.sleep(2)
-    finally:
-        clip.terminate()
-    ok, msgs = read_messages(name, limit=3)
-    fname = Path(path).name
-    if ok and msgs and fname in msgs[-1]:
-        return True, "sent file"
-    return False, f"未确认文件发出，最后消息：{msgs[-1] if ok and msgs else msgs}"
+        return send(name, path, guard)
+    except FileBlocked as exc:
+        raise TextBlocked(str(exc)) from exc
 
 
 def receive_latest_media(name, out_dir=None):

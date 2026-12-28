@@ -1,4 +1,6 @@
 """Versioned Muse delivery. Keeps old Hook syntax for a single unambiguous event."""
+import hashlib
+from pathlib import Path
 import json
 import time
 
@@ -9,6 +11,7 @@ import turns
 import dispatch
 import chat_memory
 import group_reply
+import proactive
 
 
 class Rejected(Exception):
@@ -107,6 +110,10 @@ def finish(chat, event_id, confirmed, reason, **diagnostics):
             return
         st.pop("sending")
         p = turns.find(st,event_id)
+        if sending.get("proactive_key"):
+            for entry in st.get("proactive_receipts", []):
+                if entry.get("key") == sending["proactive_key"]:
+                    entry.update(ts=now, status=reason)
         if confirmed:
             old = st.get("last_self_send")
             if old:
@@ -136,7 +143,8 @@ def finish(chat, event_id, confirmed, reason, **diagnostics):
                         # A memory failure must not invalidate an already sent receipt.
                         diagnostics["memory_action"] = "unavailable"
         elif reason != "superseded":
-            st["echoes"] = (st.get("echoes",[])+[_echo_record(sending, now)])[-8:]
+            if reason != "blocked_before_click":
+                st["echoes"] = (st.get("echoes",[])+[_echo_record(sending, now)])[-8:]
             if p:
                 cancel(st,now,reason,p,chat)
         log("delivery.jsonl",chat=chat,event_id=event_id,action=reason,
@@ -182,6 +190,8 @@ def deliver(chat, payload, fp=None, kind="send", transport=None, extra=(), *, qu
     sticker = kind == "send-sticker"
     marker = {"send-image":"[图片]", "send-file":"[文件]", "voice":"[语音]",
               "send-sticker":STICKER_PREVIEWS[0]}.get(kind,payload)
+    if kind == "send-file" and payload:
+        marker = "[文件] " + Path(payload).resolve().name
     event_id = None
     started = False
     delivered = 0
@@ -322,6 +332,8 @@ def deliver(chat, payload, fp=None, kind="send", transport=None, extra=(), *, qu
                 fn = {"send-image":listener.send_image,"send-file":listener.send_file}[kind]
                 ok, detail = fn(chat,payload,guard)
             diagnostics = {"click_state":detail} if sticker and not ok and isinstance(detail,dict) else {}
+            if not ok and detail in ("composer_not_cleared", "post_click_unverified","file_unconfirmed"):
+                diagnostics["cause"] = detail
             if target:
                 diagnostics.update(parts_confirmed=delivered,parts_requested=len(parts))
             finish(chat,event_id,ok,"confirmed" if ok else "unconfirmed",**diagnostics)
@@ -333,13 +345,16 @@ def deliver(chat, payload, fp=None, kind="send", transport=None, extra=(), *, qu
                 reply["fallback_allowed"] = False
             return reply
     except Exception as exc:
-        reason = str(exc) if isinstance(exc,(Rejected,group_reply.MentionError)) else type(exc).__name__
+        reason = str(exc) if isinstance(exc,(Rejected,group_reply.MentionError,listener.TextBlocked)) else type(exc).__name__
         if waiting_for_ui and isinstance(exc, TimeoutError):
             reason = "desktop_busy_before_action"
         if started:
             superseded = (isinstance(exc,Rejected) or
                           (quick and isinstance(exc,group_reply.MentionError))) and not sticker and not delivered
-            finish(chat,event_id,False,"superseded" if superseded else "unconfirmed",
+            status = "superseded" if superseded else "unconfirmed"
+            if isinstance(exc,listener.TextBlocked) and not delivered:
+                status = "blocked_before_click"
+            finish(chat,event_id,False,status,
                    parts_confirmed=delivered,cause=reason)
             if sticker:
                 reason = "unconfirmed; verify before retry: " + reason
@@ -353,12 +368,216 @@ def deliver(chat, payload, fp=None, kind="send", transport=None, extra=(), *, qu
         return reply
 
 
+PROACTIVE_DEDUP_WINDOW = 1800
+
+
+def _proactive_key(chat, parts, auth_key):
+    raw = "\0".join([chat, auth_key, *parts])
+    return hashlib.sha256(raw.encode("utf8")).hexdigest()
+
+
+def _owner_auth(states, cfg, roles, auth_fp, now):
+    owner = cfg.get("owner")
+    if not owner or roles.get(owner) != "owner":
+        raise Rejected("owner_not_configured")
+    st = states.get(owner, {})
+    p = turns.find(st, auth_fp) if auth_fp else None
+    if (not p or p.get("role") != "owner" or p.get("sender") != owner or not p.get("issued")
+            or p.get("channel") != "A" or st.get("muted") or st.get("sending")
+            or auth_fp in st.get("receipts", [])):
+        raise Rejected("owner_auth_invalid")
+    if now >= deadline(p):
+        raise Rejected("owner_auth_expired")
+    return owner, p["trigger"]["text"]
+
+
+def _proactive_validate(states, cfg, roles, chat, parts, auth_fp,
+                        owner_authorized, now, active_id=None, *, host_instruction=None):
+    """Owner-authorized proactive group text: whitelist group only, deduped."""
+    if cfg.get("owner_proactive") is not True:
+        raise Rejected("owner_proactive_disabled")
+    if chat not in cfg.get("groups", {}) or roles.get(chat) != "group":
+        raise Rejected("not_allowed_group")
+    if not auth_fp and not owner_authorized:
+        raise Rejected("owner_auth_required")
+    owner = cfg.get("owner")
+    if auth_fp:
+        if owner_authorized or host_instruction is not None:
+            raise Rejected("conflicting_authorization")
+        owner, instruction = _owner_auth(states, cfg, roles, auth_fp, now)
+    elif not owner or roles.get(owner) != "owner":
+        raise Rejected("owner_not_configured")
+    elif cfg.get("owner_host_proactive") is not True:
+        raise Rejected("host_proactive_disabled")
+    else:
+        instruction = host_instruction
+    plan = proactive.instruction(instruction, cfg["groups"])
+    if not plan or plan["chat"] != chat or [plan["reply"], *plan["then"]] != parts:
+        raise Rejected("owner_instruction_mismatch")
+    st = states.setdefault(chat, {})
+    expire(st, now)
+    if st.get("muted"):
+        raise Rejected("muted")
+    key = _proactive_key(chat, parts, auth_fp or "host")
+    content_key = _proactive_key(chat, parts, "content")
+    event_id = key[:32]
+    receipts = [r for r in st.get("proactive_receipts", [])
+                if isinstance(r, dict) and now - r.get("ts", 0) <= PROACTIVE_DEDUP_WINDOW]
+    st["proactive_receipts"] = receipts[-64:]
+    if active_id is None:
+        if auth_fp and event_id in st.get("receipts", []):
+            raise Rejected("already_confirmed")
+        for r in receipts:
+            if r.get("key") == key or r.get("content_key") == content_key:
+                if r.get("status", "confirmed") == "confirmed":
+                    raise Rejected("already_confirmed")
+                if r.get("status") != "blocked_before_click":
+                    raise Rejected("prior_delivery_uncertain")
+        if st.get("sending"):
+            raise Rejected("already_claimed")
+    elif st.get("sending", {}).get("id") != active_id:
+        raise Rejected("claim_lost")
+    return owner, key, content_key, event_id, st
+
+
+def deliver_proactive(chat, payload, auth_fp=None, owner_authorized=False, extra=(), *, host_instruction=None):
+    """Send text to a whitelist group on the owner's explicit instruction.
+
+    Authorization is either a live owner-private event fp (worker route) or
+    a separately enabled trusted host assertion with the exact instruction.
+    No group event fp is consumed; the send is claimed,
+    echo-recorded and logged like a normal delivery, and identical content
+    to the same group is refused for PROACTIVE_DEDUP_WINDOW seconds.
+    """
+    parts = [payload, *extra]
+    event_id = None
+    started = False
+    finished = False
+    delivered = 0
+    received = time.time()
+    try:
+        if not all(isinstance(v, str) and v.strip() and "\0" not in v for v in parts) or len(parts) > 4:
+            raise Rejected("empty_payload")
+        event_id = _proactive_key(chat, parts, auth_fp or "host")[:32]
+        with transaction() as (states, cfg, roles):
+            owner, key, content_key, event_id, st = _proactive_validate(
+                states, cfg, roles, chat, parts, auth_fp, owner_authorized, time.time(),
+                host_instruction=host_instruction)
+            if auth_fp:
+                _, original = _owner_auth(states, cfg, roles, auth_fp, time.time())
+                select_owner = cfg.get("prefetch_private", True) is True
+            log("delivery.jsonl", chat=chat, event_id=event_id,
+                action="proactive_request", source="owner_proactive",
+                auth_fp=auth_fp, owner_authorized=bool(owner_authorized),
+                received_at=received)
+        with ui_lock(65):
+            def guard():
+                if auth_fp:
+                    # Re-read the authorizing chat even if the Hook is still between scans.
+                    check_row(owner, auth_fp)
+                start = time.time()
+                row = fresh(chat)
+                now = time.time()
+                with transaction() as (states, cfg, roles):
+                    _o, _k, _c, _e, st = _proactive_validate(
+                        states, cfg, roles, chat, parts, auth_fp, owner_authorized,
+                        now, active_id=event_id if started else None, host_instruction=host_instruction)
+                    if st.get("scanned_at", 0) <= start:
+                        observe(st, chat, roles[chat], row, now,
+                                cfg.get("account", "Muse"),
+                                cfg.get("participation_groups"))
+            guard()
+            if auth_fp:
+                # Previews can omit quotes and truncate/reflow a multiline instruction.
+                rows = dispatch.context_read.visible_tail(owner, 6, private_preview=original if select_owner else None)
+                if not rows or rows[-1].strip() != original:
+                    raise Rejected("owner_fulltext_unverified")
+                guard()
+            with transaction() as (states, cfg, roles):
+                owner, key, content_key, event_id, st = _proactive_validate(
+                    states, cfg, roles, chat, parts, auth_fp, owner_authorized,
+                    time.time(), host_instruction=host_instruction)
+                now = time.time()
+                # Persist uncertainty with the claim, before any click. A crash or partial
+                # send must not make the same content eligible on the next invocation.
+                st["proactive_receipts"] = (st.get("proactive_receipts", []) + [
+                    dict(key=key, content_key=content_key, ts=now, auth_fp=auth_fp,
+                         status="in_progress")])[-64:]
+                st["sending"] = dict(id=event_id, content=parts[0], ts=now,
+                                     source="owner_proactive", thread_id=None,
+                                     sender=owner, ttl=95,
+                                     proactive_key=key, auth_fp=auth_fp)
+                log("delivery.jsonl", chat=chat, action="sending",
+                    event_id=event_id, source="owner_proactive",
+                    prepare=round(now - received, 3), kind="proactive",
+                    sender=owner, auth_fp=auth_fp)
+            started = True
+            ok, detail = False, "not_sent"
+            for index, part in enumerate(parts):
+                if index:
+                    guard()
+                    with transaction() as (states, cfg, roles):
+                        _proactive_validate(states, cfg, roles, chat, parts,
+                                            auth_fp, owner_authorized,
+                                            time.time(), active_id=event_id, host_instruction=host_instruction)
+                        st = states[chat]
+                        current = st["sending"]
+                        st["echoes"] = (st.get("echoes", []) +
+                                        [_echo_record(current, time.time())])[-8:]
+                        current["content"] = part
+                        log("delivery.jsonl", chat=chat, event_id=event_id,
+                            action="part_confirmed", part=delivered,
+                            source="owner_proactive")
+                ok, detail = listener.checked_text(chat, part, guard)
+                delivered += int(ok)
+                if not ok:
+                    break
+            finish(chat, event_id, ok, "confirmed" if ok else "unconfirmed",
+                   parts_confirmed=delivered, proactive=True, auth_fp=auth_fp)
+            finished = True
+            return dict(ok=ok, result=detail if ok else "unconfirmed; verify before retry",
+                        event_id=event_id, auth_fp=auth_fp, completed=ok, proactive=True,
+                        parts_confirmed=delivered, parts_requested=len(parts),
+                        retry_allowed=False)
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, (Rejected,listener.TextBlocked)) else type(exc).__name__
+        if isinstance(exc, TimeoutError) and not started:
+            reason = "desktop_busy_before_action"
+        if started and not finished and event_id:
+            status = "blocked_before_click" if isinstance(exc,listener.TextBlocked) and not delivered else "unconfirmed"
+            finish(chat, event_id, False, status,
+                   parts_confirmed=delivered, cause=reason, proactive=True)
+        log("delivery.jsonl", chat=chat, event_id=event_id, action="refused",
+            reason=reason, source="owner_proactive", auth_fp=auth_fp)
+        reply = dict(ok=False, result=reason, event_id=event_id, auth_fp=auth_fp, completed=False,
+                     proactive=True, parts_confirmed=delivered,
+                     retry_allowed=reason == "desktop_busy_before_action" and not started)
+        if reason == "already_confirmed":
+            reply.update(already_completed=True, retry_allowed=False)
+        return reply
+
+
+
 def cli(chat,payload,args,kind):
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--fp")
+    ap.add_argument("--owner-auth-fp")
+    ap.add_argument("--owner-authorized",action="store_true",
+                    help="trusted host only, read the original owner command on stdin")
     ap.add_argument("--then",action="append",default=[])
     opts = ap.parse_args(args)
-    reply = deliver(chat,payload,opts.fp,kind,extra=opts.then)
+    if opts.owner_auth_fp is not None or opts.owner_authorized:
+        if kind != "send" or opts.fp is not None or opts.owner_auth_fp == "" or (
+                opts.owner_auth_fp and opts.owner_authorized):
+            print(json.dumps(dict(ok=False,result="proactive_text_only",completed=False),ensure_ascii=False))
+            return 1
+        import sys
+        direct = (sys.stdin.read(2050).removesuffix("\n")
+                  if opts.owner_authorized and not sys.stdin.isatty() else None)
+        reply = deliver_proactive(chat,payload,opts.owner_auth_fp,
+                                  opts.owner_authorized,extra=opts.then,host_instruction=direct)
+    else:
+        reply = deliver(chat,payload,opts.fp,kind,extra=opts.then)
     print(json.dumps(reply,ensure_ascii=False))
     return 0 if reply["ok"] else 1

@@ -149,6 +149,27 @@ class HostTimingTests(unittest.TestCase):
             self.assertEqual(self.invoke(["--send"], dict(self.request, expires_at=time.time()-1)), 1)
             run.assert_not_called()
 
+    def test_revision_skips_only_the_exact_old_worker_before_ssh(self):
+        newer = dict(self.events[1], supersedes=self.fp)
+        self.assertEqual(self.invoke(["--record-wake"], [newer]),0)
+        with patch.object(reply.subprocess,"run") as run:
+            run.return_value.returncode=0
+            self.assertEqual(self.invoke(["--send"],self.request),1)
+            run.assert_not_called()
+            self.assertEqual(self.invoke(["--send"],dict(self.request,fp="b"*32,expires_at=time.time()+179)),0)
+            run.assert_called_once()
+        self.assertEqual(self.records()[2]["status"],"superseded")
+
+    def test_proactive_has_its_own_receipt_and_original_auth(self):
+        item = dict(self.request,proactive=True,expires_at=time.time()+175)
+        self.assertIn("--owner-auth-fp",reply.command(item)[-1])
+        receipt = dict(proactive=True, auth_fp=self.fp, event_id="f"*32, ok=True, completed=True)
+        with patch.object(reply.subprocess,"run") as run:
+            run.return_value = subprocess.CompletedProcess([],0,stdout=json.dumps(receipt))
+            self.assertEqual(reply.batch([item])[0]["event_id"],"f"*32)
+            run.return_value = subprocess.CompletedProcess([],0,stdout=json.dumps(dict(receipt,auth_fp="e"*32)))
+            self.assertFalse(reply.batch([item])[0]["completed"])
+
     def test_idle_dry_run_and_invalid_marks_never_record(self):
         self.assertEqual(self.hook("SILENT no_change"), "SILENT")
         with patch.object(reply.subprocess, "run") as run:

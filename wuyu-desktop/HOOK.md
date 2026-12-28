@@ -84,6 +84,20 @@ python3 -B adapter/listener.py send "$chat" '你好' --then '你现在在干什�
 
 只有 `confirmed` 才能作为发送成功的证据。维护者可在虚拟机执行 `python3 -B service/poll.py --queue "$chat"` 查看该会话的任务和近期结果。群昵称无法确认时不要猜测或改发给另一个人。会话笔记由内核自动处理，换宿主时参照 [本地记忆与迁移](OPERATIONS.md#本地记忆与迁移)。
 
+### 主人派活主动群发
+
+VM 配置 `owner_proactive: true` 时，主人可以在微信私聊指定一个白名单群和完整正文。例子如下。
+
+- “去测试群发：大家晚安”会发送“大家晚安”。
+- “去测试群发：第一句||第二句”会依次发两个气泡，最多四个。
+- “去测试群冒个泡”对应“大家好呀”，“去测试群道晚安”对应“大家晚安”。
+
+Worker 只在确认主人本轮明确要求群发、事件带有 `group_request` 时，才把这个对象原样作为 JSON 标准输入交给 `python3 -B ~/hooks/scripts/reply.py --send`。先发群消息，再单独向主人报告实际结果。群发的 `auth_fp` 对应主人私聊，`event_id` 对应群发回执，二者不同。私聊回复后原授权失效。群里没有 @ 也可以发送，不消耗群里其他人的提问。
+
+只有“补发”、没写群名、正文不完整、引用或群名不唯一时，向主人索取完整指令。禁止根据历史聊天补群名或拼正文。内核在发送前核对当前主人私聊、原文、群名和逐段正文。同一群相同内容 30 分钟内去重。部分成功或状态不明时禁止重发整批。群聊、trusted、ordinary 都不能授权。遇到拒绝时不得改用其他发送方式。
+
+宿主直达是独立的信任入口，默认关闭。仅在可信宿主能单独核实主人身份且获准使用时，同时配置 `owner_host_proactive: true` 和 `owner_proactive: true`。仅限该宿主在 VM 上执行 `adapter/listener.py send` 时附加 `--owner-authorized`，标准输入传主人完整单行指令。VM 会比对群和内容，但不能代替平台认证发言者。普通 Worker 不使用该入口。
+
 ### 原生表情包的 Worker 规则
 
 默认打字。轻松接梗、庆祝、打趣时，一张贴切的图能接住话就可单独发图。明确要原生表情包时优先满足。正事、安慰、复杂问题、指定文字时用文字。遵守每个事件的 `sticker_mode`。optional 按语境选，on_request 仅本次明确要图才用，off 禁用。未安装工具或缺少这个字段时沿用原流程。别连续刷图。语音和其他媒体沿用原规则。
@@ -137,7 +151,7 @@ python3 adapter/ui_lock.py timeout 30 python3 adapter/listener.py read "$chat" 6
 
 正式回复使用 `python3 -B ~/hooks/scripts/voice.py --send` 等回执，或按下面的要求启用后台模式。标准输入为 JSON 对象，将当前事件的 `chat`、`trigger.fp`、`expires_at` 分别复制到 `chat`、`fp`、`expires_at`，不重新计算时间。将口语正文放进 `text`，不念 Markdown、链接或命令。不要把消息拼进 shell。
 
-**合成不设总时限。** 检查宿主的 `say.py` 及外层调用，去掉固定合成总时限，保留连接异常处理。工具会等 Fish 返回。单条音频仍须符合 300 字、55 秒、4 MiB 的限制。原事件有效期仍为 120 秒，合成完成后如果剩余时间不足以录音和校验会放弃发送。合成期间不持有 VM 桌面锁。
+**合成不设总时限。** 检查宿主的 `say.py` 及外层调用，去掉固定合成总时限，保留连接异常处理。工具会等 Fish 返回。单条音频仍须符合 300 字、55 秒、4 MiB 的限制。原事件有效期仍为 180 秒，合成完成后如果剩余时间不足以录音和校验会放弃发送。合成期间不持有 VM 桌面锁。
 
 **后台模式。** Linux 宿主先在与正式 Worker 相同的工具环境验证任务退出后子进程仍能运行。可在独立测试目录用假合成脚本和假 SSH 运行 `service/test_voice_host.py`，另用跨工具调用的无害延时写临时文件验证平台不会回收子进程。通过后，在正式提示中明确写入“已启用后台模式，单条语音用 voice.py --submit，混合批量用 reply.py --batch-submit”。未验证或平台会清理后台进程时继续同步调用。禁止先后台提交再同步发同一条。
 
@@ -149,7 +163,7 @@ python3 adapter/ui_lock.py timeout 30 python3 adapter/listener.py read "$chat" 6
 
 ### 其他本地媒体
 
-仅在获得授权且 VM 上的文件已经准备好时使用。图片和文件依赖桌面剪贴板。语音还需要可用的 PulseAudio 兼容服务、`pactl`、`paplay`、FFmpeg 或 GStreamer。语音发送会临时切换输入源，建议使用独立桌面。没有内置语音生成服务。
+仅在获得授权且 VM 上的文件已经准备好时使用。文件走微信原生选择器，复制附件核对唯一文件 URI 后只点一次发送。此操作会替换 VM 剪贴板。只有输入框清空且出现对应文件名的新气泡才确认成功。已有草稿、窗口变化或回执不明时停止，不手动按回车、不重发。语音还需要可用的 PulseAudio 兼容服务、`pactl`、`paplay`、FFmpeg 或 GStreamer。语音发送会临时切换输入源，建议使用独立桌面。没有内置语音生成服务。
 
 ```bash
 python3 adapter/ui_lock.py timeout 90 python3 adapter/listener.py send-image "$chat" "$image" --fp "$fp"

@@ -428,8 +428,8 @@ class Tests(unittest.TestCase):
 
     def test_stale_preview_on_reconnect_and_midnight(self):
         self.now=time.mktime((2026,12,27,0,1,10,0,0,-1))
-        self.rows["g"]=dict(row("甲: @Muse 旧消息",1),clock_label="23:58")
-        self.rows["me"]=dict(row("稍早的消息",1),clock_label="23:59")
+        self.rows["g"]=dict(row("甲: @Muse 旧消息",1),clock_label="23:57")
+        self.rows["me"]=dict(row("稍早的消息",1),clock_label="23:58")
         self.advance(.1)
         event,=self.advance()
         self.assertEqual(event["chat"],"me")
@@ -486,9 +486,37 @@ class Tests(unittest.TestCase):
         self.assertFalse(self.send(fp)["ok"])
         self.assertFalse(self.advance(3))
 
+    def test_draft_does_not_replace_real_question(self):
+        fp=self.ask()
+        self.rows["me"]=row("[草稿] 还没发",0)
+        self.assertFalse(self.advance())
+        self.rows["me"]=row("hello",0)
+        self.assertFalse(self.advance())
+        self.assertEqual(self.st()["pending"]["event_id"],fp)
+
+    def test_draft_present_is_not_reported_as_clicked(self):
+        fp=self.ask()
+        with patch.object(sender.listener,"checked_text",side_effect=sender.listener.TextBlocked("draft_present")):
+            self.assertEqual(sender.deliver("me","answer",fp)["result"],"draft_present")
+        result=poll.queue_status("me")["recent"][-1]
+        self.assertEqual((result["action"],result["cause"]),("blocked_before_click","draft_present"))
+        self.assertNotIn("sending",self.st())
+        self.assertFalse(self.st().get("echoes"))
+
+    def test_file_receipt_filters_only_matching_self_preview(self):
+        fp=self.ask()
+        with patch.object(sender.listener,"send_file",return_value=(True,"sent file")):
+            self.assertTrue(sender.deliver("me","/tmp/demo.txt",fp,kind="send-file")["ok"])
+        self.assertTrue(d.echo(self.st(),"[文件] demo.txt",0,time.time()))
+        self.assertFalse(d.echo(self.st(),"[文件] demo.txt",1,time.time()))
+        self.assertFalse(d.echo(self.st(),"[文件] other.txt",0,time.time()))
+
     def test_timeout(self):
         fp=self.ask()
         self.advance(125)
+        self.assertEqual(self.st()["pending"]["event_id"],fp)
+        self.assertEqual(d.MAX_AGE,180)
+        self.advance(55)
         self.assertFalse(self.send(fp)["ok"])
 
     def test_old_group_turn_cannot_break_other_chats(self):
@@ -499,6 +527,8 @@ class Tests(unittest.TestCase):
         self.assertEqual([e["chat"] for e in self.advance()],["me"])
         self.assertEqual(self.st("g")["pending"]["event_id"],fp)
         self.advance(55)
+        self.assertEqual(self.st("g")["pending"]["event_id"],fp)
+        self.advance(60)
         self.assertEqual(self.st("g")["last_drop"],"expired")
 
     def test_bad_chat_rolls_back_only_that_observation(self):

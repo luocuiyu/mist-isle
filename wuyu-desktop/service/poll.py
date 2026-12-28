@@ -12,6 +12,7 @@ from pathlib import Path
 from dispatch import (STATE, ROOT, config, transaction, lock, ui_lock, save, load,
                       observe, ready, recover, log, rank)
 import listener
+import proactive
 import turns
 from dispatch import deadline
 
@@ -128,6 +129,16 @@ def tick(*, live=False):
                     observe(st, chat, roles[chat], rows[chat], now, cfg.get("account","Muse"),
                             cfg.get("participation_groups"))
                 batch = ready({chat:st}, roles, now, rows)
+                if (roles[chat]=="owner" and chat==cfg.get("owner")
+                        and cfg.get("owner_proactive") is True):
+                    for item in batch:
+                        plan = proactive.instruction(item["trigger"]["text"], cfg.get("groups", {}))
+                        if plan:
+                            item["group_request"] = dict(plan, proactive=True,
+                                fp=item["trigger"]["fp"], expires_at=item["expires_at"])
+                            item["delivery"] = ("核实主人明确要求发群消息后，先把 group_request 原样作为 JSON "
+                                "标准输入交给 python3 -B ~/hooks/scripts/reply.py --send。"
+                                "按实际回执回复主人。未确认不重发，不改群名或正文。")
                 p = st.get("pending") or {}
                 if live and batch and p.get("ping") and p.get("issued")==now:
                     p["live_ping"] = True
@@ -188,7 +199,7 @@ def queue_status(chat):
                 if r.get("chat")!=chat or not r.get("event_id"):
                     continue
                 if r.get("action") not in ("confirmed","cancelled","revised","superseded",
-                                           "unconfirmed","refused","orphaned_claim"):
+                                           "unconfirmed","refused","orphaned_claim","blocked_before_click"):
                     continue
                 key = r["event_id"]
                 if r["action"]=="refused" and key in outcomes:

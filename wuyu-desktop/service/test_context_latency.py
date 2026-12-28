@@ -39,6 +39,14 @@ class PrivateSelection(unittest.TestCase):
         with patch.object(reader.time,"sleep"):
             return reader._select_private(self.ui, "app", self.nodes, self.api, None, "me", "你好吗")
 
+    def test_media_aliases_only_when_the_entire_label_matches(self):
+        for preview,last in [("[图片]","图片"),("[文件] a.pdf","文件\na.pdf\n25KB"),
+                             ('[语音] 1"','语音1"秒')]:
+            self.assertTrue(reader._matches_preview(preview,last))
+        for preview,last in [("[图片]","图片\n引用 甲"),("[文件] a","文件\na.pdf\n25KB"),
+                             ('[语音] 1"','语音2"秒'),("好","好！")]:
+            self.assertFalse(reader._matches_preview(preview,last))
+
     def test_unique_foreground_matching_row_is_rechecked(self):
         self.assertIs(self.select(), self.ui._chat.return_value)
         self.ui._click.assert_called_once_with(self.row, self.api)

@@ -195,6 +195,24 @@ def visible_tail(chat, limit=6, *, private_preview=None):
     return rows if view.get_child_count()==count else []
 
 
+def _matches_preview(preview, last):
+    """WeChat uses different labels for the same attachment in the list and bubble."""
+    preview, last = preview.strip(), last.strip()
+    if preview == last:
+        return True
+    if preview == "[图片]" and last == "图片":
+        return True
+    if preview.startswith("[文件] "):
+        rows = last.splitlines()
+        return (len(rows)>=2 and rows[0] in ("文件","[文件]")
+                and bool(rows[1]) and preview=="[文件] "+rows[1])
+    if preview.startswith("[语音]"):
+        from send_voice import parse_voice_duration
+        duration = parse_voice_duration(preview)
+        return duration is not None and duration == parse_voice_duration(last)
+    return False
+
+
 def read(chat, fp, limit=6):
     from dispatch import ui_lock, transaction
     from delivery import validate, check_row, Rejected
@@ -218,7 +236,7 @@ def read(chat, fp, limit=6):
                     else visible_tail(chat, limit))
             if msgs:
                 check_row(chat, fp)
-                if preview and msgs[-1].strip() != preview.strip():
+                if preview and not _matches_preview(preview, msgs[-1]):
                     return {"reason": "tail_mismatch"}
                 return {"messages": msgs[-limit:]}
             return {"reason": "not_visible_or_changed"}

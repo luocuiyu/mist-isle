@@ -43,6 +43,32 @@ def timing(fp, stage, **fields):
         pass
 
 
+def superseded(fp):
+    """Cheap early exit for revised work. The VM still validates every actual send."""
+    if not valid_fp(fp):
+        return False
+    try:
+        path = Path.home()/".wuyu/host_timing.jsonl"
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                return False
+            stream.seek(max(0, info.st_size-131072))
+            for row in stream.read(131072).splitlines():
+                if b'"superseded"' in row and fp.encode() in row:
+                    try:
+                        record = json.loads(row)
+                        if (isinstance(record, dict) and record.get("fp")==fp
+                                and record.get("stage")=="superseded"):
+                            return True
+                    except (ValueError, UnicodeError):
+                        continue
+    except (OSError, RuntimeError, AttributeError):
+        pass
+    return False
+
+
 def command(request):
     chat, reply, fp = (request[k] for k in ("chat", "reply", "fp"))
     more = request.get("then", [])
@@ -52,10 +78,17 @@ def command(request):
         raise ValueError("chat, reply and fp are required")
     if not valid_fp(fp):
         raise ValueError("expected trigger.fp from the current WAKE")
+    if "proactive" in request and type(request["proactive"]) is not bool:
+        raise ValueError("proactive must be a boolean")
+    if request.get("proactive") and "expires_at" not in request:
+        raise ValueError("owner event expiry required")
     # delivery.deliver owns the desktop lock and the original event deadline.
     # An extra outer five-second lock could discard a valid waiting text.
-    args = ["timeout", "-k", "2", "95", "python3", "-B",
-            "adapter/listener.py", "send", chat, reply, "--fp", fp]
+    # proactive=true: fp is the live owner-private event authorizing a
+    # proactive text to a whitelist group chat (no group event consumed).
+    flag = "--owner-auth-fp" if request.get("proactive") is True else "--fp"
+    args = ["timeout", "-k", "2", "155", "python3", "-B",
+            "adapter/listener.py", "send", chat, reply, flag, fp]
     args.extend("--then="+part for part in more)
     remote = ('cd "$HOME/wuyu-desktop" && export DISPLAY=:0 '
               'XDG_RUNTIME_DIR="/run/user/$(id -u)" '
@@ -76,10 +109,15 @@ def batch_item(item, submit=False):
             raise ValueError
         script = Path(__file__).resolve().with_name(kind + ".py")
         mode = "--submit" if submit and kind == "voice" else "--send"
-        limits = {} if kind == "voice" else {"timeout": 115}
+        limits = {} if kind == "voice" else {"timeout": 175}
         proc = subprocess.run([sys.executable, "-B", str(script), mode],
                               input=json.dumps(item).encode(), capture_output=True, **limits)
         data = json.loads(proc.stdout)
+        if item.get("proactive") is True:
+            if (not isinstance(data,dict) or data.get("proactive") is not True
+                    or data.get("auth_fp") != fp or not valid_fp(data.get("event_id"))):
+                raise ValueError
+            fp = data["event_id"]
         if isinstance(data, dict) and data.get("event_id") == fp:
             if (mode == "--submit" and proc.returncode == 0 and data.get("accepted") is True
                     and data.get("completed") is False and data.get("result") == "submitted"):
@@ -127,7 +165,11 @@ def main(args):
         for event in request:
             trigger = event.get("trigger") if isinstance(event, dict) else None
             if isinstance(trigger, dict):
-                timing(trigger.get("fp"), "wake")
+                fp = trigger.get("fp")
+                old = event.get("supersedes")
+                if valid_fp(fp) and valid_fp(old) and old != fp:
+                    timing(old, "superseded", replacement=fp)
+                timing(fp, "wake")
         return 0
     if args == ["--started"]:
         if not isinstance(request, dict) or set(request) != {"fp"} or not valid_fp(request["fp"]):
@@ -139,8 +181,12 @@ def main(args):
         print('Validated only. Use --send to deliver one current event.')
         return 0
     fp = request["fp"]
+    if superseded(fp):
+        timing(fp, "send_skipped", status="superseded")
+        print(json.dumps(dict(ok=False, completed=False, event_id=fp, result="superseded")))
+        return 1
     if "expires_at" in request and (type(request["expires_at"]) not in (int, float)
-                                    or not time.time() < request["expires_at"] <= time.time()+125):
+                                    or not time.time() < request["expires_at"] <= time.time()+185):
         timing(fp, "send_skipped", status="invalid_or_expired")
         print(json.dumps(dict(ok=False, completed=False, event_id=fp, result="invalid_or_expired")))
         return 1
@@ -148,7 +194,7 @@ def main(args):
     start = time.monotonic()
     status, code = "returned", None
     try:
-        code = subprocess.run(cmd, stdin=subprocess.DEVNULL, timeout=105).returncode
+        code = subprocess.run(cmd, stdin=subprocess.DEVNULL, timeout=165).returncode
     except subprocess.TimeoutExpired:
         status = "timeout"
     except OSError:

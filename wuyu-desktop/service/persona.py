@@ -88,21 +88,48 @@ def direct_event(e, now):
                          "python3 -B ~/hooks/scripts/reply.py --send。过期或结果不明不补发。")
 
 
+def compact_event(event):
+    """Preserve tasks, questions, media, revisions and permissions without duplicate text."""
+    if event.get("role") not in ("owner","trusted","ordinary") or event.get("channel") != "A":
+        return event
+    e = event.copy()
+    thread = e.get("thread_msgs")
+    if not isinstance(thread, list) or not thread or not all(isinstance(m,dict) for m in thread):
+        return event
+    if e.get("questions") == [dict(sender=m.get("sender"), text=m.get("text")) for m in thread]:
+        e.pop("questions")
+    # The only version accepted for sending is trigger.fp. Per-message content
+    # hashes are not send credentials and used to be mistaken for that version.
+    e["thread_msgs"] = [{k:v for k,v in m.items() if k not in ("fp","priority")} for m in thread]
+    if e.get("preview") == e["trigger"]["text"]:
+        e.pop("preview",None)
+    for k in ("reply_target","background_msgs","operation","continuous_stop",
+              "latest_related_content","followup","supersedes"):
+        if not e.get(k):
+            e.pop(k,None)
+    return e
+
+
 def payload(events, verified):
     original = json.dumps(events, ensure_ascii=False)
-    if len(events) != 1 or not verified:
+    if not verified:
         return original
     try:
-        direct = direct_event(events[0], time.time())
-        if not direct:
+        direct = direct_event(events[0], time.time()) if len(events)==1 else None
+        compact = [direct] if direct else [compact_event(e) for e in events]
+        if compact == events:
             return original
-        result = json.dumps([direct], ensure_ascii=False, separators=(",", ":"))
+        result = json.dumps(compact, ensure_ascii=False, separators=(",", ":"))
     except (KeyError, IndexError, AttributeError, TypeError, ValueError):
         return original
     try:
-        log("delivery.jsonl", action="worker_payload", event_id=direct["trigger"]["fp"],
-            path="direct", bytes_before=len(original.encode()), bytes_after=len(result.encode()))
-    except OSError:
+        for e, old in zip(compact, events):
+            if e is not old:
+                log("delivery.jsonl", action="worker_payload", event_id=e["trigger"]["fp"],
+                    path="direct" if direct else "compact",
+                    bytes_before=len(json.dumps([old], ensure_ascii=False).encode()),
+                    bytes_after=len(json.dumps([e], ensure_ascii=False, separators=(",", ":")).encode()))
+    except (OSError, KeyError, TypeError):
         pass
     return result
 

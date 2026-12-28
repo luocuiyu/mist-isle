@@ -148,36 +148,15 @@ def _checked_click(ui, opened, name, a, btn):
 
 
 def _tail(opened):
-    view = opened["target"]["messages"]
-    view.clear_cache()
-    count = view.get_child_count()
-    rows = []
-    for i in range(max(count-3, 0), count):
-        item = view.get_child_at_index(i)
-        item.clear_cache()
-        rows.append(item.get_name())
-    view.clear_cache()
-    if view.get_child_count() != count:
-        return None  # A mixed snapshot must not count as an appended bubble.
-    return count, rows
+    import bubble
+    return bubble.tail(opened["target"]["messages"])
 
 
 def _new_voice(before, after, dur):
-    if not before or not after or not 0 < dur <= 55:
+    import bubble
+    if not 0 < dur <= 55 or not bubble.advanced(before,after):
         return None
-    count, rows = before
-    new_count, tail = after
-    if (count < 1 or new_count not in (count, count + 1)
-            or len(rows) != min(3, count) or len(tail) != min(3, new_count)):
-        return None
-    # A virtualized view may shift by one without growing. Require two
-    # retained bubbles and reject a mere label change in the last row.
-    if new_count == count and (len(rows) < 3 or rows[:-1] == tail[:-1]):
-        return None
-    overlap = tail[:-1]
-    if not any(overlap) or rows[-len(overlap):] != overlap:
-        return None
-    seconds = parse_voice_duration(tail[-1])
+    seconds = parse_voice_duration(after[1][-1])
     return seconds if seconds is not None and dur - 1 < seconds <= dur + 1.5 else None
 
 

@@ -54,6 +54,12 @@ python3 -B service/chat_memory.py forget --chat '测试' --role group --note '�
 
 普通回复的有效期为 180 秒，表情冷却和音频缓存独立保持 120 秒。语音回执至少保留 185 秒。宿主记录新的 `supersedes` 时把旧 fp 标为 `superseded`。文字在 SSH 前、语音在排队前、开始合成前和上传前核对该标记。已开始的合成不强杀。标记缺失仍由 VM 执行最终校验。
 
+### 连发与代发
+
+单条私聊沿用原先约 0.32 秒的合并等待。已唤醒的私聊收到补充就立即撤销原版本。若两条间隔在 12 秒内，按最近的发送间隔给补充留出合并时间，首次补充起最多等 7.25 秒，上次分发起最多等 12 秒。更晚的补充走正常修订流程。等待只影响当前会话，停止、撤回、明确语音、记忆指令和其他人的问题独立处理。旧文字任务到 VM 时会提前释放对应的合并等待。私聊全文读取失败后，剩余轮询时间充足时复核预览，跳过已失效的唤醒。
+
+代发和回执见 [主人指令](HOOK.md#主人指定群或联系人代发)。只有在主人明确同意跳过模型时，才把获准会话的完整名称写入 VM 的 `fast_relay_chats` 数组。设回 `[]` 即停止接收新的本地代发。它不增加名单权限，也不授权从历史猜测目标。未启用时由 Muse 使用 `--relay` 一次提交，逐次执行授权校验和发送确认。后台进程异常退出时，25 秒后检查目标状态，仍在发送时继续等待。只有状态报告可以交给 Muse，禁止重新代发。语音和自由聊天始终交给 Muse。
+
 ### 时间记录
 
 按 `trigger.fp` 对齐 VM 的 `event_id` 和宿主的 `fp`。先在 VM 执行 `python3 -B service/poll.py --queue '测试'`。已分发的任务显示 `waited` 秒，超过 20 秒仍未开始发送时标记 `slow`，每个版本只记录一次，不重启 Worker。
@@ -61,7 +67,9 @@ python3 -B service/chat_memory.py forget --chat '测试' --role group --note '�
 | 位置 | 记录 | 对应阶段 |
 | --- | --- | --- |
 | VM 的 `service/state/delivery.jsonl` | `context_ready`、`context_reused`、`context_fallback`、`wake_emitted` | 读到全文、复用全文、回退到预览、正式输出 WAKE。看同一事件的 `elapsed`、`reason` 和 `context_elapsed` |
-| 同上 | `worker_payload` | `path=direct` 表示设定已同步，单条私聊匹配日常短句，最近 5 秒读取的全文末条与提问一致。`path=compact` 表示仅删去重复的私聊字段，任务、上下文和记忆仍保留。`bytes_before`、`bytes_after` 是单个事件按数组编码的 UTF-8 字节数，不能用来推算模型耗时 |
+| 同上 | `burst_ready`、`wake_skipped` | 连发合并后分发、全文读取期间已被替代而未唤醒。后者不能计入云端调用次数 |
+| 同上 | `local_relay_started`、`local_relay_result` | 已启动本地代发、两步结果。按主人 fp 关联，目标会话另有独立 event_id，必须查看 confirmed |
+| 同上 | `worker_payload` | `path` 区分 direct 单句、burst 连发、relay 代发、notice 状态报告及 compact 去重后的私聊。`bytes_before`、`bytes_after` 是单个事件按数组编码的 UTF-8 字节数，不能用来推算模型耗时 |
 | Muse 的 `~/.wuyu/host_timing.jsonl` | `wake`、可选的 `worker_started` | 准备调用平台 wake、实际启动回调。没有回调就无法拆出排队耗时 |
 | 同上 | `voice_start`、可选的 `voice_submitted`、`tts_start`、`tts_finished`、`tts_ready` 或 `tts_cache_hit`、`voice_end` | 语音工具启动、后台受理、合成开始与结束、音频校验通过或复用、最终结果。后台受理和合成开始两行可能交错 |
 | 同上 | `send_start`、`ssh_return` | 文字或语音开始发送、SSH 返回。此段包含传输和 VM 处理，退出码不能证明收件端已读 |

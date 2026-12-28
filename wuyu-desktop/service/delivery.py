@@ -358,6 +358,17 @@ def deliver(chat, payload, fp=None, kind="send", transport=None, extra=(), *, qu
                    parts_confirmed=delivered,cause=reason)
             if sticker:
                 reason = "unconfirmed; verify before retry: " + reason
+        if reason=="superseded" and fp:
+            # The obsolete worker returned, so there is no longer contention
+            # to absorb. Release only the matching successor, never the old text.
+            try:
+                with transaction(.1) as (states,_,roles):
+                    successor = states.get(chat,{}).get("pending",{})
+                    if (roles.get(chat)!="group" and not successor.get("issued")
+                            and successor.get("supersedes")==fp):
+                        successor.pop("worker_issued",None)
+            except (OSError,TimeoutError,ValueError):
+                pass
         log("delivery.jsonl",chat=chat,event_id=event_id or fp,
             action="ack_skipped" if quick else "refused",reason=reason)
         reply = dict(ok=False,result=reason,event_id=event_id,completed=False,parts_confirmed=delivered)
@@ -388,15 +399,18 @@ def _owner_auth(states, cfg, roles, auth_fp, now):
         raise Rejected("owner_auth_invalid")
     if now >= deadline(p):
         raise Rejected("owner_auth_expired")
-    return owner, p["trigger"]["text"]
+    return owner, p
 
 
 def _proactive_validate(states, cfg, roles, chat, parts, auth_fp,
                         owner_authorized, now, active_id=None, *, host_instruction=None):
-    """Owner-authorized proactive group text: whitelist group only, deduped."""
+    """Authorize only a listed target and exact owner instructions."""
     if cfg.get("owner_proactive") is not True:
         raise Rejected("owner_proactive_disabled")
-    if chat not in cfg.get("groups", {}) or roles.get(chat) != "group":
+    if roles.get(chat) in ("trusted","ordinary") and chat != cfg.get("owner"):
+        if cfg.get("owner_proactive_private") is not True:
+            raise Rejected("owner_proactive_private_disabled")
+    elif chat not in cfg.get("groups", {}) or roles.get(chat) != "group":
         raise Rejected("not_allowed_group")
     if not auth_fp and not owner_authorized:
         raise Rejected("owner_auth_required")
@@ -404,16 +418,18 @@ def _proactive_validate(states, cfg, roles, chat, parts, auth_fp,
     if auth_fp:
         if owner_authorized or host_instruction is not None:
             raise Rejected("conflicting_authorization")
-        owner, instruction = _owner_auth(states, cfg, roles, auth_fp, now)
+        owner, pending = _owner_auth(states, cfg, roles, auth_fp, now)
     elif not owner or roles.get(owner) != "owner":
         raise Rejected("owner_not_configured")
     elif cfg.get("owner_host_proactive") is not True:
         raise Rejected("host_proactive_disabled")
     else:
-        instruction = host_instruction
-    plan = proactive.instruction(instruction, cfg["groups"])
+        pending = dict(trigger=dict(text=host_instruction))
+    plan, evidence = proactive.plan_for(pending,cfg) or (None,[])
     if not plan or plan["chat"] != chat or [plan["reply"], *plan["then"]] != parts:
         raise Rejected("owner_instruction_mismatch")
+    if pending.get("local_relay") and not proactive.local_allowed(cfg,plan):
+        raise Rejected("local_relay_disabled")
     st = states.setdefault(chat, {})
     expire(st, now)
     if st.get("muted"):
@@ -427,8 +443,11 @@ def _proactive_validate(states, cfg, roles, chat, parts, auth_fp,
     if active_id is None:
         if auth_fp and event_id in st.get("receipts", []):
             raise Rejected("already_confirmed")
+        matches = {content_key}
+        if len(evidence)>1:
+            matches.add(_proactive_key(chat,parts[:1],"content"))
         for r in receipts:
-            if r.get("key") == key or r.get("content_key") == content_key:
+            if r.get("key") == key or r.get("content_key") in matches:
                 if r.get("status", "confirmed") == "confirmed":
                     raise Rejected("already_confirmed")
                 if r.get("status") != "blocked_before_click":
@@ -441,13 +460,13 @@ def _proactive_validate(states, cfg, roles, chat, parts, auth_fp,
 
 
 def deliver_proactive(chat, payload, auth_fp=None, owner_authorized=False, extra=(), *, host_instruction=None):
-    """Send text to a whitelist group on the owner's explicit instruction.
+    """Send text to a listed group or contact on the owner's explicit instruction.
 
     Authorization is either a live owner-private event fp (worker route) or
     a separately enabled trusted host assertion with the exact instruction.
-    No group event fp is consumed; the send is claimed,
+    No target event fp is consumed; the send is claimed,
     echo-recorded and logged like a normal delivery, and identical content
-    to the same group is refused for PROACTIVE_DEDUP_WINDOW seconds.
+    to the same chat is refused for PROACTIVE_DEDUP_WINDOW seconds.
     """
     parts = [payload, *extra]
     event_id = None
@@ -464,7 +483,8 @@ def deliver_proactive(chat, payload, auth_fp=None, owner_authorized=False, extra
                 states, cfg, roles, chat, parts, auth_fp, owner_authorized, time.time(),
                 host_instruction=host_instruction)
             if auth_fp:
-                _, original = _owner_auth(states, cfg, roles, auth_fp, time.time())
+                _, pending = _owner_auth(states,cfg,roles,auth_fp,time.time())
+                _, evidence = proactive.plan_for(pending,cfg)
                 select_owner = cfg.get("prefetch_private", True) is True
             log("delivery.jsonl", chat=chat, event_id=event_id,
                 action="proactive_request", source="owner_proactive",
@@ -489,8 +509,8 @@ def deliver_proactive(chat, payload, auth_fp=None, owner_authorized=False, extra
             guard()
             if auth_fp:
                 # Previews can omit quotes and truncate/reflow a multiline instruction.
-                rows = dispatch.context_read.visible_tail(owner, 6, private_preview=original if select_owner else None)
-                if not rows or rows[-1].strip() != original:
+                rows = dispatch.context_read.visible_tail(owner, 6, private_preview=evidence[-1] if select_owner else None)
+                if not rows or [r.strip() for r in rows[-len(evidence):]] != evidence:
                     raise Rejected("owner_fulltext_unverified")
                 guard()
             with transaction() as (states, cfg, roles):

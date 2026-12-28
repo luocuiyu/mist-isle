@@ -10,13 +10,13 @@ import time
 HANDOFF = "poll_handoff.json"
 
 
-def record_wake(outcome, log, **timing):
+def record_wake(outcome, log, *, action="wake_emitted", **timing):
     prefix = "WAKE new_messages "
     if not outcome.startswith(prefix):
         return
     try:
         for event in json.loads(outcome[len(prefix):]):
-            log("delivery.jsonl", action="wake_emitted", event_id=event["trigger"]["fp"],
+            log("delivery.jsonl", action=action, event_id=event["trigger"]["fp"],
                 mode=event.get("reply_mode", "normal"), context=event.get("context_source"),
                 remaining=round(event["expires_at"] - time.time(), 3), **timing)
     except (OSError, KeyError, TypeError, ValueError):
@@ -63,6 +63,7 @@ def run(state, tick, log):
     from dispatch import save
     from persona import emit
     from context_read import enrich
+    from poll import still_current
     boot, previous = previous_round(state)
     first = time.monotonic()
     end = first + 49
@@ -82,9 +83,15 @@ def run(state, tick, log):
             scans += 1
             if outcome.startswith("WAKE "):
                 decided = time.monotonic()
-                outcome = enrich(outcome, end - decided, log)
+                raw = outcome
+                outcome = enrich(raw, end - decided, log)
                 if outcome is None:
+                    still_current(raw, obsolete=True)
+                    record_wake(raw, log, action="wake_skipped")
                     continue  # Superseded during the desktop read. Scan for the new version.
+                if end-time.monotonic()>.55 and not still_current(outcome):
+                    record_wake(outcome, log, action="wake_skipped")
+                    continue
                 enriched = time.monotonic()
                 emit(outcome)
                 emitted = time.monotonic()

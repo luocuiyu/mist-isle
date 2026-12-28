@@ -123,6 +123,19 @@ class PersonaTests(unittest.TestCase):
         self.assertNotIn("questions",short)
         self.assertEqual(json.loads(persona.payload([task],False)),[task])
 
+    def test_burst_keeps_whole_thread_and_latest_version(self):
+        e = self.private("补充一件事")
+        e["thread_msgs"].insert(0,dict(text="第一件事",sender="me"))
+        e["supersedes"]="d"*32
+        short = persona.compact_event(e)
+        self.assertEqual(short["worker_path"],"burst")
+        self.assertEqual(short["trigger"],e["trigger"])
+        self.assertEqual(short["supersedes"],"d"*32)
+        self.assertEqual([r["text"] for r in short["thread_msgs"]],["第一件事","补充一件事"])
+        for update in (dict(context_at=time.time()-8),dict(context_source="preview"),
+                       dict(role="group"),dict(reply_mode="voice"),dict(sender="other")):
+            self.assertNotIn("worker_path",persona.compact_event(dict(e,**update)))
+
     def test_full_payload_on_doubt(self):
         e = self.private("你现在忙吗")
         e["wechat_persona"] = dict(version="v", summary="自然")

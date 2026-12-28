@@ -10,5 +10,7 @@
   "verify_group": "测试",
   "verify_members": 3,
   "owner_proactive": false,
+  "owner_proactive_private": false,
+  "fast_relay_chats": [],
   "owner_host_proactive": false
 }

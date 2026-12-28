@@ -85,11 +85,15 @@ def command(request):
     # delivery.deliver owns the desktop lock and the original event deadline.
     # An extra outer five-second lock could discard a valid waiting text.
     # proactive=true: fp is the live owner-private event authorizing a
-    # proactive text to a whitelist group chat (no group event consumed).
+    # proactive text to a whitelist group or listed private chat.
     flag = "--owner-auth-fp" if request.get("proactive") is True else "--fp"
     args = ["timeout", "-k", "2", "155", "python3", "-B",
             "adapter/listener.py", "send", chat, reply, flag, fp]
     args.extend("--then="+part for part in more)
+    return vm_command(args)
+
+
+def vm_command(args):
     remote = ('cd "$HOME/wuyu-desktop" && export DISPLAY=:0 '
               'XDG_RUNTIME_DIR="/run/user/$(id -u)" '
               'DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$(id -u)/bus" && exec ')
@@ -176,8 +180,16 @@ def main(args):
             return 2
         timing(request["fp"], "worker_started")
         return 0
-    cmd = command(request)
-    if args != ["--send"]:
+    relay = args == ["--relay"]
+    if relay:
+        if (not isinstance(request,dict) or set(request)!={"fp","expires_at"}
+                or not valid_fp(request.get("fp"))):
+            print(json.dumps(dict(ok=False,completed=False,result="invalid_relay")))
+            return 2
+        cmd = vm_command(["timeout","-k","2","155","python3","-B","service/relay.py",request["fp"]])
+    else:
+        cmd = command(request)
+    if not relay and args != ["--send"]:
         print('Validated only. Use --send to deliver one current event.')
         return 0
     fp = request["fp"]

@@ -82,6 +82,18 @@ class HostTimingTests(unittest.TestCase):
         self.assertEqual(self.log.stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.log.parent.stat().st_mode & 0o777, 0o700)
 
+    def test_relay_is_one_ssh_and_cannot_change_a_recipient_or_reuse_old_authorization(self):
+        request=dict(fp=self.fp,expires_at=time.time()+170)
+        with patch.object(reply.subprocess,"run") as run:
+            run.return_value.returncode=0
+            self.assertEqual(self.invoke(["--relay"],request),0)
+            self.assertEqual(shlex.split(run.call_args.args[0][-1])[-2:],["service/relay.py",self.fp])
+            self.assertEqual(self.invoke(["--relay"],dict(request,chat="other")),2)
+            self.assertEqual(self.invoke(["--relay"],dict(request,expires_at=0)),1)
+            reply.timing(self.fp,"superseded")
+            self.assertEqual(self.invoke(["--relay"],request),1)
+            run.assert_called_once()
+
     def test_reply_uses_same_ssh_route_as_hook_with_quoted_body(self):
         wrapper=self.home/"workspace/wuyu-service/vm_ssh.sh"
         request=dict(self.request,reply="a' $(false)\n中文",then=["继续"])

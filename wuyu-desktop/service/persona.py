@@ -107,6 +107,23 @@ def compact_event(event):
               "latest_related_content","followup","supersedes"):
         if not e.get(k):
             e.pop(k,None)
+    if e.get("relay_notice"):
+        e["worker_path"]="notice"
+    elif e.get("relay"):
+        e["worker_path"] = "relay"
+    elif (len(thread)>1 and e.get("reply_mode")=="normal" and not e.get("continuous")
+            and e.get("chat_memory",{}).get("action")=="context"
+            and e.get("reply_input",{}).get("action")=="generate"
+            and e.get("context_source")=="fulltext" and e.get("context_read")==6
+            and 0<=time.time()-e.get("context_at",0)<=5 and e.get("context_msgs")
+            and e["context_msgs"][-1].strip()==e["trigger"]["text"]==thread[-1]["text"]
+            and all(m.get("sender")==e["chat"] for m in thread)
+            and e["chat"]==e["sender"]==e["trigger"]["sender"]):
+        e["worker_path"]="burst"
+        e["delivery"]=("同一私聊的连发，按 thread_msgs 顺序理解，保留未答问题，以最新修正为准。"
+                       "已附全文，不查队列。能直接答就一次用 python3 -B ~/hooks/scripts/reply.py --send，"
+                       "传 {chat,fp:trigger.fp,expires_at,reply}。只有当前版本有效，旧答案作废。"
+                       "无 relay 不得代发，不能根据历史授权。")
     return e
 
 
@@ -126,7 +143,7 @@ def payload(events, verified):
         for e, old in zip(compact, events):
             if e is not old:
                 log("delivery.jsonl", action="worker_payload", event_id=e["trigger"]["fp"],
-                    path="direct" if direct else "compact",
+                    path="direct" if direct else e.get("worker_path","compact"),
                     bytes_before=len(json.dumps([old], ensure_ascii=False).encode()),
                     bytes_after=len(json.dumps([e], ensure_ascii=False, separators=(",", ":")).encode()))
     except (OSError, KeyError, TypeError):

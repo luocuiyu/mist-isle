@@ -105,13 +105,18 @@ class PollTiming(unittest.TestCase):
             poll_loop.run(self.state, self.tick, broken)
         persona.emit.assert_called_once_with(EVENT)
 
-    def test_superseded_during_context_attempt_logs_only_the_final_tick(self):
+    def test_superseded_read_records_skip_but_emits_only_the_final_tick(self):
         with patch.object(context_read, "enrich", side_effect=[None, EVENT]):
             poll_loop.run(self.state, self.tick, self.record)
-        self.assertEqual(len(self.log), 2)
-        self.assertEqual(self.log[0][1]["scan_to_wake"], .04)
-        self.assertEqual(self.log[1][1]["scans"], 2)
-        self.assertEqual(self.log[1][1]["seconds"], .055)
+        self.assertEqual(len(self.log),3)
+        skipped,wake,summary=[row for _,row in self.log]
+        self.assertEqual(skipped["action"],"wake_skipped")
+        self.assertNotIn("scan_to_wake",skipped)
+        self.assertEqual(wake["action"],"wake_emitted")
+        self.assertEqual(wake["scan_to_wake"], .04)
+        self.assertEqual(summary["scans"], 2)
+        self.assertEqual(summary["seconds"], .055)
+        persona.emit.assert_called_once_with(EVENT)
 
 
 class CombinedHook(unittest.TestCase):
@@ -126,6 +131,7 @@ class CombinedHook(unittest.TestCase):
                 shutil.copyfile(Path(__file__).with_name(name+".py"), service/(name+".py"))
             (service / "poll.py").write_text(
                 "from dispatch import STATE, lock, log\n"
+                "def still_current(outcome,*,obsolete=False): return not obsolete\n"
                 "def tick(*,live): return " + repr(EVENT) + "\n")
             profile = vm / "WECHAT_PERSONA.md"
             profile.write_text("Private test profile")

@@ -195,12 +195,35 @@ def version(st, now, previous, role, observed=None):
     p["behind"] = 0
     p.pop("issued", None)
     p.pop("slow_logged", None)
+    p.pop("local_relay",None)
+    p.pop("relay_notice",None)
     if previous.get("issued"):
         st["require_fp_until"] = now + MAX_AGE
         p["supersedes"] = previous.get("event_id")
+        if role != "group":
+            p["worker_issued"] = previous["issued"]
     first = previous.get("burst_at", now) if not previous.get("issued") else now
     p["burst_at"] = first
     p["due_at"] = min(first + MAX_HOLD, now + (.15 if p.get("supersedes") else HOLD))
+
+
+def private_due(p, now):
+    """Bound a live revision burst without sleeping the poller or delaying first contact."""
+    due = p["due_at"]
+    if (p.get("role") not in ("owner", "trusted", "ordinary") or p.get("issued")
+            or p.get("channel") != "A" or p.get("reply_mode") == "voice"
+            or p.get("memory_result") or not p.get("supersedes") or not p.get("worker_issued")):
+        return due
+    # The old fp is invalid immediately. Only the latest *unissued* version
+    # waits. Repeated edits must never move this window indefinitely.
+    start = p["burst_at"]
+    created = p["created"]
+    events = p["events"]
+    gap = created - events[-2]["ts"] if len(events)>1 else 0
+    if gap < 0 or gap > 12 or now >= deadline(p)-10:
+        return due
+    quiet = min(6.5, max(1.1, gap+1.1)) if len(events)==2 else 3.25
+    return max(due, min(start+7.25, created+quiet, p["worker_issued"]+12))
 
 
 def observe(st, chat, role, row, now, actor="Muse", participation_groups=None):
@@ -491,7 +514,7 @@ def rank(e):
             {"ping":0,"greeting":0,"voice":2}.get(e.get("reply_mode"),1), e["due_at"])
 
 
-def ready(states, roles, now, visible):
+def ready(states, roles, now, visible, *, live=False):
     result = []
     for chat, st in states.items():
         expire(st, now)
@@ -505,6 +528,14 @@ def ready(states, roles, now, visible):
                 continue
             if p.get("issued") or now < p["due_at"]:
                 continue
+            if live:
+                due = private_due(p,now)
+                if now < due:
+                    continue
+                if due > p["due_at"]:
+                    log("delivery.jsonl",chat=chat, action="burst_ready", event_id=p["event_id"],
+                        count=len(p["events"]), quiet=round(now-p["created"],3),
+                        window=round(now-p["burst_at"],3))
             p["issued"]=now
             result.append(event(chat,st,roles[chat],p))
             log("decisions.jsonl",chat=chat,pending=p,lag=round(now-p["created"],3))

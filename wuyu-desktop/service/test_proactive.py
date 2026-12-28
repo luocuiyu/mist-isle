@@ -1,4 +1,4 @@
-"""Owner-authorized proactive group text delivery, without a desktop."""
+"""Owner-authorized text delivery to listed chats, without a desktop."""
 import json
 from pathlib import Path
 import tempfile
@@ -10,6 +10,7 @@ import dispatch as d
 import delivery
 import proactive
 import poll
+import relay
 
 OWNER = "owner1"
 GROUP = "g1"
@@ -140,9 +141,162 @@ class ProactiveTests(unittest.TestCase):
             fp=event["trigger"]["fp"],expires_at=event["expires_at"]))
         self.assertFalse(self.sent)
 
+    def private(self, *messages):
+        cfg=json.loads(self.cfg.read_text())
+        cfg.update(owner_proactive_private=True)
+        cfg["roles"][".朋友"]="trusted"
+        self.cfg.write_text(json.dumps(cfg))
+        self.instruction=messages[-1]
+        self.owner_row["preview"]=self.instruction
+        with d.transaction() as (states,_,roles):
+            states[OWNER]["snapshot"]=self.owner_row.copy()
+            states[".朋友"]=dict(snapshot=dict(preview="old",unread=0,tagged=False))
+            p=states[OWNER]["pending"]
+            p["events"]=[dict(sender=OWNER,text=s,ts=time.time()-18*(len(messages)-i-1),source="A")
+                         for i,s in enumerate(messages)]
+            p["trigger"]=p["events"][-1]
+        return p,cfg
+
+    def test_single_relay_confirmed_before_receipt_and_never_replays(self):
+        p,cfg=self.private("给.朋友发：明天见")
+        item=dict(trigger=dict(fp=AUTH),expires_at=time.time()+160)
+        proactive.offer(item,p,cfg)
+        self.assertEqual(item["private_request"]["reply"],"明天见")
+        self.assertEqual(item["relay"]["fp"],AUTH)
+        answer=relay.execute(AUTH)
+        self.assertTrue(answer["completed"],answer)
+        self.assertTrue(answer["target"]["completed"] and answer["receipt"]["completed"])
+        self.assertFalse(relay.execute(AUTH)["completed"])
+        self.assertEqual(self.sent,[(".朋友","明天见"),(OWNER,"已发给「.朋友」了。")])
+
+    def test_two_bubbles_must_match_live_owner_tail(self):
+        seq=["去叫.朋友起床","叫他别拖延了"]
+        p,cfg=self.private(*seq)
+        self.assertEqual(proactive.plan_for(p,cfg)[0],
+                         dict(chat=".朋友",reply="起床啦",then=["别拖延了"]))
+        self.assertFalse(relay.execute(AUTH)["completed"])
+        self.assertFalse(self.sent)
+        with patch.object(d.context_read,"visible_tail",return_value=seq):
+            answer=relay.execute(AUTH)
+        self.assertTrue(answer["completed"],answer)
+        self.assertEqual(self.sent[:2],[(".朋友","起床啦"),(".朋友","别拖延了")])
+        self.assertEqual(len(self.sent),3)
+
+    def test_no_carryover_for_permission_change_quote_or_unknown_author(self):
+        for msg in ("把主动私聊也打开","补发","给朋友发：晚安","取消","叫他别发了","提醒他先不发",
+                    "给.朋友发：晚安\n引用别人","给owner1发：晚安"):
+            self.private("去叫.朋友起床",msg)
+            self.assertFalse(relay.execute(AUTH)["completed"],msg)
+        p,cfg=self.private("去叫.朋友起床","再提醒她吃饭")
+        p["events"][0]["ts"]-=60
+        self.assertFalse(proactive.plan_for(p,cfg))
+        p["events"][0].update(ts=p["events"][1]["ts"]-1,sender="not-owner")
+        self.assertFalse(proactive.plan_for(p,cfg))
+        self.assertFalse(self.sent)
+
+    def test_disabled_or_modified_private_target_cannot_send(self):
+        _,cfg=self.private("去叫.朋友起床")
+        self.assertFalse(delivery.deliver_proactive(".朋友","换内容",AUTH)["ok"])
+        self.assertFalse(delivery.deliver_proactive(GROUP,"起床啦",AUTH)["ok"])
+        cfg["owner_proactive_private"]=False
+        self.cfg.write_text(json.dumps(cfg))
+        r=delivery.deliver_proactive(".朋友","起床啦",AUTH)
+        self.assertEqual(r["result"],"owner_proactive_private_disabled")
+        self.assertFalse(self.sent)
+
+    def test_relay_never_reports_unknown_or_repeats_a_confirmed_target(self):
+        self.private("私聊.朋友：明天见")
+        with patch.object(delivery.listener,"checked_text",return_value=(False,"unknown")) as click:
+            result=relay.execute(AUTH)
+            self.assertFalse(result["completed"])
+            self.assertIsNone(result["receipt"])
+            click.assert_called_once()
+        self.assertFalse(relay.execute(AUTH)["completed"])
+        self.assertFalse(self.sent)
+
+    def test_receipt_is_cancelled_on_new_owner_input(self):
+        self.private("去叫.朋友起床")
+        def interrupt(chat,text,guard):
+            sent=self.click(chat,text,guard)
+            self.owner_row.update(preview="还有别的事",unread=1)
+            return sent
+        with patch.object(delivery.listener,"checked_text",side_effect=interrupt):
+            result=relay.execute(AUTH)
+        self.assertTrue(result["target"]["completed"])
+        self.assertFalse(result["completed"])
+        self.assertEqual(self.sent,[(".朋友","起床啦")])
+        self.assertEqual(d.load("engine_state.json",{})[OWNER]["pending"]["trigger"]["text"],"还有别的事")
+
     def test_no_auth_refused(self):
         reply = delivery.deliver_proactive(GROUP, "晚安")
         self.assertEqual(reply["result"], "owner_auth_required")
+
+    def arm_local(self, allowed):
+        p,cfg=self.private("给.朋友发：明天见")
+        cfg["fast_relay_chats"]=allowed
+        self.cfg.write_text(json.dumps(cfg))
+        with d.transaction() as (states,_,_):
+            p=states[OWNER]["pending"]
+            p.update(due_at=time.time()-1,priority=10,reply_mode="normal",
+                     reply_input={"action":"generate","body":self.instruction})
+            p.pop("issued")
+        for mock in [patch.object(poll,"STATE",self.state),
+                     patch.object(poll,"sample",return_value={OWNER:self.owner_row}),
+                     patch.object(poll,"_RELAY_CHILD",None),patch.object(poll,"launch_relay")]:
+            self.addCleanup(mock.stop)
+            self.launch=mock.start()
+
+    def test_local_worker_one_job_no_model_wake_for_opted_in_target(self):
+        self.arm_local([".朋友"])
+        self.assertIn("SILENT",poll.tick(live=True))
+        self.assertIn("SILENT",poll.tick(live=True))
+        self.launch.assert_called_once_with(AUTH)
+        self.assertEqual(poll.queue_status(OWNER)["pending"][0]["status"],"local_relay")
+        self.assertEqual(relay.execute(AUTH)["result"],"local_relay_claimed")
+        self.assertTrue(relay.local_worker(AUTH)["completed"])
+        self.assertFalse(relay.local_worker(AUTH)["completed"])
+        self.assertEqual(len(self.sent),2)
+
+    def test_local_worker_opt_in_not_inherited_and_manual_probe_never_launches(self):
+        self.arm_local(["other"])
+        self.assertIn("WAKE",poll.tick(live=True))
+        self.launch.assert_not_called()
+        self.assertFalse(relay.local_worker(AUTH)["completed"])
+        self.assertFalse(self.sent)
+
+    def test_local_worker_disabled_in_probe_and_spawn_failure_falls_back_once(self):
+        self.arm_local([".朋友"])
+        self.assertIn("WAKE",poll.tick())
+        self.launch.assert_not_called()
+        with d.transaction() as (states,_,_):
+            states[OWNER]["pending"].pop("issued")
+        self.launch.side_effect=OSError
+        self.assertIn("WAKE",poll.tick(live=True))
+        self.assertIn("SILENT",poll.tick(live=True))
+        self.assertTrue(relay.execute(AUTH)["completed"])
+
+    def test_failed_or_crashed_local_job_only_wakes_for_notice(self):
+        self.arm_local([".朋友"])
+        self.assertIn("SILENT",poll.tick(live=True))
+        with patch.object(time,"time",return_value=time.time()+26):
+            event,=json.loads(poll.tick(live=True).split(" ",2)[2])
+            self.assertEqual(event["relay_notice"],"target_unconfirmed")
+            self.assertNotIn("relay",event)
+            self.assertNotIn("private_request",event)
+            self.assertIn("SILENT",poll.tick(live=True))
+            self.assertFalse(relay.local_worker(AUTH)["completed"])
+            self.assertFalse(relay.execute(AUTH)["completed"])
+        self.assertFalse(self.sent)
+        self.launch.assert_called_once()
+
+    def test_uncertain_local_target_never_retries_or_claims_success(self):
+        self.arm_local([".朋友"])
+        self.assertIn("SILENT",poll.tick(live=True))
+        with patch.object(delivery.listener,"checked_text",return_value=(False,"unknown")) as send:
+            self.assertFalse(relay.local_worker(AUTH)["completed"])
+            self.assertIn("target_unconfirmed",poll.tick(live=True))
+            self.assertIn("SILENT",poll.tick(live=True))
+            send.assert_called_once()
         self.assertEqual(self.sent, [])
 
     def test_non_whitelist_group_refused(self):

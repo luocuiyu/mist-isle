@@ -18,6 +18,7 @@ from dispatch import deadline
 
 _CHILD = None
 _ACK_CHILD = None
+_RELAY_CHILD = None
 
 
 def sample(names):
@@ -99,6 +100,14 @@ def ack_ping(fp):
     deliver(chat,"在呢",fp,quick=True)
 
 
+def launch_relay(fp):
+    global _RELAY_CHILD
+    _RELAY_CHILD = subprocess.Popen(
+        ["timeout","-k","2","155",sys.executable,"-B",str(Path(__file__).with_name("relay.py")),
+         "--local",fp], start_new_session=True,stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+
+
 def tick(*, live=False):
     cfg, roles = config()
     start = time.time()
@@ -119,6 +128,8 @@ def tick(*, live=False):
     now = time.time()
     events = []
     ack = None
+    local = None
+    free = live and (_RELAY_CHILD is None or _RELAY_CHILD.poll() is not None)
     available = live and (_ACK_CHILD is None or _ACK_CHILD.poll() is not None)
     with transaction(.15) as (states, cfg, roles):
         for chat in (states.keys() | rows.keys()) & roles.keys():
@@ -128,17 +139,19 @@ def tick(*, live=False):
                 if chat in rows and st.get("scanned_at",0) <= start:
                     observe(st, chat, roles[chat], rows[chat], now, cfg.get("account","Muse"),
                             cfg.get("participation_groups"))
-                batch = ready({chat:st}, roles, now, rows)
-                if (roles[chat]=="owner" and chat==cfg.get("owner")
-                        and cfg.get("owner_proactive") is True):
+                owner = roles[chat]=="owner" and chat==cfg.get("owner")
+                if owner and live:
+                    proactive.recover_local(st,states,now)
+                batch = ready({chat:st}, roles, now, rows, live=live)
+                if owner:
                     for item in batch:
-                        plan = proactive.instruction(item["trigger"]["text"], cfg.get("groups", {}))
-                        if plan:
-                            item["group_request"] = dict(plan, proactive=True,
-                                fp=item["trigger"]["fp"], expires_at=item["expires_at"])
-                            item["delivery"] = ("核实主人明确要求发群消息后，先把 group_request 原样作为 JSON "
-                                "标准输入交给 python3 -B ~/hooks/scripts/reply.py --send。"
-                                "按实际回执回复主人。未确认不重发，不改群名或正文。")
+                        pending = turns.find(st,item["trigger"]["fp"])
+                        proactive.offer(item,pending,cfg)
+                        plan = item.get("private_request") or item.get("group_request")
+                        if (plan and free and local is None and not st.get("sending")
+                                and proactive.local_allowed(cfg,plan) and deadline(pending)>now+20):
+                            local = item
+                            pending["local_relay"]=dict(fp=plan["fp"],chat=plan["chat"],until=now+25)
                 p = st.get("pending") or {}
                 if live and batch and p.get("ping") and p.get("issued")==now:
                     p["live_ping"] = True
@@ -154,6 +167,22 @@ def tick(*, live=False):
             events.extend(batch)
         needed = any(due_recovery(s, now) for s in states.values())
     events.sort(key=rank)
+    if local is not None and local in events:
+        fp=local["trigger"]["fp"]
+        try:
+            launch_relay(fp)
+        except OSError:
+            # No child was started. Hand the event to the normal Worker once.
+            with transaction() as (states,_,_):
+                p = turns.find(states.get(local["chat"],{}),fp)
+                if p:
+                    p.pop("local_relay",None)
+        else:
+            events.remove(local)
+            try:
+                log("delivery.jsonl",action="local_relay_started",event_id=fp)
+            except OSError:
+                pass
     if ack:
         try:
             launch_ack(ack)
@@ -165,6 +194,45 @@ def tick(*, live=False):
         except OSError as exc:
             log("delivery.jsonl",action="recovery_error",reason=type(exc).__name__)
     return "WAKE new_messages " + json.dumps(events,ensure_ascii=False) if events else "SILENT no_change"
+
+
+def still_current(outcome, *, obsolete=False):
+    """A private fallback can be several scans old. Refresh the row, never issue work here."""
+    prefix = "WAKE new_messages "
+    if not outcome.startswith(prefix):
+        return True
+    try:
+        events = json.loads(outcome[len(prefix):])
+        if len(events)!=1:
+            return True
+        event = events[0]
+        if event.get("role") not in ("owner","trusted","ordinary") or event.get("context_source")!="preview":
+            return True
+        chat, fp = event["chat"],event["trigger"]["fp"]
+        start = time.time()
+        row = None if obsolete else sample({chat}).get(chat)
+        with transaction(.08) as (states,cfg,roles):
+            st = states.get(chat,{})
+            if roles.get(chat)!=event["role"]:
+                return False
+            if row and turns.find(st,fp) and st.get("scanned_at",0)<=start:
+                observe(st,chat,roles[chat],row,time.time(),cfg.get("account","Muse"))
+            if turns.find(st,fp):
+                return True
+            # No Worker was launched for this intermediate revision. Preserve
+            # the last real parent and skip its hold if there wasn't one.
+            latest = st.get("pending")
+            if latest and latest.get("supersedes")==fp:
+                if event.get("supersedes"):
+                    latest["supersedes"]=event["supersedes"]
+                else:
+                    latest.pop("supersedes",None)
+                latest.pop("worker_issued",None)
+            return False
+    except Exception:
+        # Preserve the original wake on a transient read error. All sends
+        # independently require validation against the live desktop.
+        return True
 
 
 def queue_status(chat):
@@ -179,6 +247,7 @@ def queue_status(chat):
     for p in turns.all_pending(st):
         state = ("expired" if deadline(p)<=now else
                  "sending" if st.get("sending",{}).get("id")==p.get("event_id") else
+                 "local_relay" if p.get("local_relay") else
                  "issued" if p.get("issued") else "waiting")
         pending.append(dict(sender=p.get("sender"),event_id=p.get("event_id"),
                             thread_id=p.get("thread_id"),status=state,

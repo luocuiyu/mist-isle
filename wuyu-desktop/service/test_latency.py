@@ -167,6 +167,59 @@ class TimingTests(unittest.TestCase):
         self.tick(17)
         self.launch.assert_not_called()
 
+    def test_private_burst_replays_observed_arrivals_without_delaying_other_chats(self):
+        self.cfg.write_text(json.dumps(dict(roles={"g":"trusted","b":"ordinary"})))
+        self.rows["b"]=row("old",0)
+        arrivals = [0,5.406,11.607,20.677,23.475]
+        seen, wakes, other = 0, [], []
+        for i in range(121):
+            now = i*.25
+            if seen<len(arrivals) and now>=arrivals[seen]:
+                seen+=1
+                self.rows["g"]=row("part"+str(seen),seen)
+            if now==6:
+                self.rows["b"]=row("first")
+            raw = self.tick(now)
+            if raw.startswith(d.context_read.PREFIX):
+                for event in json.loads(raw[len(d.context_read.PREFIX):]):
+                    (wakes if event["chat"]=="g" else other).append((now,event))
+        self.assertEqual([t for t,_ in other],[6.5])
+        self.assertEqual(wakes[0][0],.5)
+        self.assertLessEqual(len(wakes),3)
+        self.assertLessEqual(wakes[-1][0],27)
+        self.assertEqual([m["text"] for m in wakes[-1][1]["thread_msgs"]],
+                         ["part"+str(i) for i in range(1,6)])
+        for (_,older),(_,newer) in zip(wakes,wakes[1:]):
+            self.assertEqual(older["trigger"]["fp"],newer["supersedes"])
+
+    def test_fallback_race_drops_unsent_wake_and_preserves_followup(self):
+        self.cfg.write_text(json.dumps(dict(roles={"g":"owner"})))
+        self.rows["g"]=row("first")
+        self.tick(0)
+        raw=self.tick(.5)
+        self.rows["g"]=row("second",2)
+        self.now=10003.6
+        self.assertFalse(poll.still_current(raw))
+        event,=json.loads(self.tick(4)[len(d.context_read.PREFIX):])
+        self.assertEqual([m["text"] for m in event["thread_msgs"]],["first","second"])
+        self.assertFalse(event["supersedes"])
+        self.assertTrue(poll.still_current(d.context_read.PREFIX+json.dumps([event])))
+
+    def test_stale_submit_releases_only_the_replacement_and_never_clicks(self):
+        self.cfg.write_text(json.dumps(dict(roles={"g":"trusted"})))
+        self.rows["g"]=row("first")
+        self.tick(0)
+        old,=json.loads(self.tick(.5)[len(d.context_read.PREFIX):])
+        self.rows["g"]=row("second",2)
+        self.tick(5)
+        self.assertIn("SILENT",self.tick(5.5))
+        with patch.object(delivery.listener,"checked_text") as send:
+            result=delivery.deliver("g","old reply",old["trigger"]["fp"])
+            self.assertEqual(result["result"],"superseded")
+            send.assert_not_called()
+        self.assertIn("WAKE",self.tick(5.75))
+        self.assertIn("SILENT",self.tick(6.5))
+
     def test_slow_private_worker_does_not_mark_next_revision_slow(self):
         self.cfg.write_text(json.dumps(dict(roles={"g":"owner"})))
         self.rows["g"]=row("第一条")

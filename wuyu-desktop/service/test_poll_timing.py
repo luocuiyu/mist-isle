@@ -127,7 +127,7 @@ class CombinedHook(unittest.TestCase):
             service = vm / "service"
             service.mkdir(parents=True)
             for name in ("dispatch", "group_trigger", "topic", "context_read", "turns",
-                         "chat_memory", "poll_loop", "persona"):
+                         "chat_memory", "poll_loop", "persona", "file_jobs"):
                 shutil.copyfile(Path(__file__).with_name(name+".py"), service/(name+".py"))
             (service / "poll.py").write_text(
                 "from dispatch import STATE, lock, log\n"

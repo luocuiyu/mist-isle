@@ -46,13 +46,26 @@ def all_pending(st):
     return ([st["pending"]] if st.get("pending") else []) + st.get("waiting", [])
 
 
+def outstanding(st):
+    """File work lives outside the conversational queue and is never promoted into it."""
+    return all_pending(st) + list(st.get("file_jobs",{}).values())
+
+
 def find(st, fp):
     if fp is None:
         return st.get("pending")
+    if isinstance(fp,str) and fp in st.get("file_jobs",{}):
+        return st["file_jobs"][fp]
     return next((p for p in all_pending(st) if p.get("event_id")==fp), None)
 
 
 def remove(st, p):
+    jobs=st.get("file_jobs",{})
+    if jobs.get(p.get("event_id")) is p:
+        jobs.pop(p["event_id"])
+        if not jobs:
+            st.pop("file_jobs",None)
+        return
     items = [other for other in all_pending(st) if other is not p]
     st.pop("pending", None)
     st.pop("waiting", None)

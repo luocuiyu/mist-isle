@@ -13,6 +13,7 @@ from dispatch import (STATE, ROOT, config, transaction, lock, ui_lock, save, loa
                       observe, ready, recover, log, rank)
 import listener
 import proactive
+import file_jobs
 import turns
 from dispatch import deadline
 
@@ -146,6 +147,8 @@ def tick(*, live=False):
                 if owner:
                     for item in batch:
                         pending = turns.find(st,item["trigger"]["fp"])
+                        if pending.get("job") or pending.get("job_capacity"):
+                            continue
                         proactive.offer(item,pending,cfg)
                         plan = item.get("private_request") or item.get("group_request")
                         if (plan and free and local is None and not st.get("sending")
@@ -244,7 +247,7 @@ def queue_status(chat):
         return {"ok":False,"reason":"not_allowed"}
     st = load("engine_state.json",{}).get(chat,{})
     pending = []
-    for p in turns.all_pending(st):
+    for p in turns.outstanding(st):
         state = ("expired" if deadline(p)<=now else
                  "sending" if st.get("sending",{}).get("id")==p.get("event_id") else
                  "local_relay" if p.get("local_relay") else
@@ -255,6 +258,10 @@ def queue_status(chat):
                             waited=round(max(0,now-p.get("issued",now)),2),
                             slow=state=="issued" and bool(p.get("slow_logged")),
                             expires_at=deadline(p)))
+        if p.get("job"):
+            info=file_jobs.summary(p,now)
+            pending[-1].update(job=info,slow=info["stalled"],
+                               status=info["stage"] if state=="issued" else state)
     path = STATE/"delivery.jsonl"
     outcomes = {}
     if path.exists():

@@ -23,7 +23,7 @@ class MemorySyncTests(unittest.TestCase):
         service = self.vm / "service"
         (service / "state").mkdir(parents=True)  # created by the real poll_loop before emit()
         for name in ("persona.py", "dispatch.py", "group_trigger.py", "topic.py", "chat_memory.py",
-                     "context_read.py", "turns.py"):
+                     "context_read.py", "turns.py", "file_jobs.py"):
             shutil.copyfile(Path(__file__).with_name(name), service / name)
         self.profile = self.vm / "WECHAT_PERSONA.md"
         self.profile.write_text("微信设定摘要：接梗。\n原文 $(false) ' 中文。", encoding="utf8")

@@ -89,6 +89,11 @@ def command(request):
     flag = "--owner-auth-fp" if request.get("proactive") is True else "--fp"
     args = ["timeout", "-k", "2", "155", "python3", "-B",
             "adapter/listener.py", "send", chat, reply, flag, fp]
+    if "job_id" in request:
+        if (not valid_fp(request["job_id"]) or request.get("proactive") or more or
+                "expires_at" not in request):
+            raise ValueError("task replies require job_id, fp and deadline")
+        args.extend(["--job-id",request["job_id"]])
     args.extend("--then="+part for part in more)
     return vm_command(args)
 
@@ -153,8 +158,91 @@ def batch(items, *, submit=False):
         return [job.result() for job in jobs]
 
 
+JOB_STAGES=("start","download","parse","analyze","compose","heartbeat","failed","status")
+ERRORS=("unavailable","download_failed","too_large","unsupported","parse_failed",
+        "model_error","permission_denied","timeout","cancelled","other")
+
+
+def checkpoint(item):
+    """Record the actual tool call and its result, separately from the platform wake."""
+    if (not isinstance(item,dict) or not valid_fp(item.get("fp"))
+            or not valid_fp(item.get("job_id")) or item.get("stage") not in JOB_STAGES
+            or item.keys()-{"fp","job_id","stage","done","total","ack","error"}
+            or ("ack" in item and (type(item["ack"]) is not bool or item["stage"]!="start"))
+            or ("error" in item and (item["error"] not in ERRORS or item["stage"]!="failed"))
+            or (item["stage"]=="failed" and "error" not in item)
+            or (("done" in item or "total" in item) and
+                (type(item.get("done")) is not int or type(item.get("total")) is not int
+                 or not 0<=item["done"]<=item["total"]<=10**12 or not item["total"]
+                 or item["stage"] in ("start","failed","status")))):
+        print(json.dumps(dict(ok=False,result="invalid_checkpoint")))
+        return 2
+    fp,stage=item["fp"],item["stage"]
+    if stage!="status" and superseded(fp):
+        timing(fp,"job_skipped",status="superseded")
+        print(json.dumps(dict(ok=False,result="superseded")))
+        return 1
+    fields={k:item[k] for k in ("job_id","done","total","error") if k in item}
+    if stage!="status":
+        timing(fp,"job_"+stage,**fields)
+    start=time.monotonic()
+    result=dict(ok=False,result="checkpoint_unconfirmed",event_id=fp)
+    try:
+        cmd=vm_command(["timeout","-k","2","95","python3","-B","service/file_jobs.py"])
+        proc=subprocess.run(cmd,input=json.dumps(item).encode(),capture_output=True,timeout=105)
+        data=json.loads(proc.stdout)
+        if (isinstance(data,dict) and data.get("event_id")==fp and
+                (data.get("ok") is False or (proc.returncode==0 and data.get("ok") is True
+                                            and data.get("job_id")==item["job_id"]))):
+            result=data
+    except (OSError,ValueError,subprocess.SubprocessError):
+        pass
+    if stage!="status":
+        timing(fp,"job_return",operation=stage,elapsed=round(time.monotonic()-start,3),
+               accepted=result["ok"],ack=result.get("ack") in ("confirmed",))
+    print(json.dumps(result,ensure_ascii=False))
+    return 0 if result["ok"] else 1
+
+
+def trace(fp):
+    """Read bounded local timing without SSH, message bodies or cross-event history."""
+    if not valid_fp(fp):
+        return 2
+    rows=[]
+    try:
+        folder=Path.home()/".wuyu"
+        if folder.is_symlink():
+            return 1
+        fd=os.open(folder/"host_timing.jsonl",os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+        with os.fdopen(fd,"rb") as s:
+            info=os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.getuid() or info.st_mode & 0o077:
+                return 1
+            s.seek(max(0,info.st_size-1048576))
+            for line in s.read(1048576).splitlines():
+                try:
+                    record=json.loads(line)
+                except (ValueError,UnicodeError):
+                    continue
+                if not isinstance(record,dict) or record.get("fp")!=fp:
+                    continue
+                rows.append({k:v for k,v in record.items() if k in (
+                    "ts","stage","elapsed","status","returncode","operation","done","total",
+                    "accepted","ack","error","replacement","job_id")})
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return 1
+    print(json.dumps(dict(fp=fp,events=rows[-128:]),ensure_ascii=False))
+    return 0
+
+
 def main(args):
+    if len(args)==2 and args[0]=="--trace":
+        return trace(args[1])
     request = json.load(sys.stdin)
+    if args==["--job"]:
+        return checkpoint(request)
     if args in (["--batch-send"], ["--batch-submit"]):
         try:
             results = batch(request, submit=args == ["--batch-submit"])
@@ -197,8 +285,9 @@ def main(args):
         timing(fp, "send_skipped", status="superseded")
         print(json.dumps(dict(ok=False, completed=False, event_id=fp, result="superseded")))
         return 1
+    max_age=7205 if not relay and "job_id" in request else 185
     if "expires_at" in request and (type(request["expires_at"]) not in (int, float)
-                                    or not time.time() < request["expires_at"] <= time.time()+185):
+                                    or not time.time() < request["expires_at"] <= time.time()+max_age):
         timing(fp, "send_skipped", status="invalid_or_expired")
         print(json.dumps(dict(ok=False, completed=False, event_id=fp, result="invalid_or_expired")))
         return 1

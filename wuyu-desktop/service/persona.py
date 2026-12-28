@@ -107,7 +107,9 @@ def compact_event(event):
               "latest_related_content","followup","supersedes"):
         if not e.get(k):
             e.pop(k,None)
-    if e.get("relay_notice"):
+    if e.get("file_task"):
+        e["worker_path"]="file"
+    elif e.get("relay_notice"):
         e["worker_path"]="notice"
     elif e.get("relay"):
         e["worker_path"] = "relay"

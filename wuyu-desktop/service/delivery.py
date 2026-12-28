@@ -12,6 +12,7 @@ import dispatch
 import chat_memory
 import group_reply
 import proactive
+import file_jobs
 
 
 class Rejected(Exception):
@@ -19,7 +20,7 @@ class Rejected(Exception):
 
 
 def validate(st, role, fp, now, active=False, before_lock=False):
-    if not fp and (role=="group" or st.get("waiting")):
+    if not fp and (role=="group" or st.get("waiting") or st.get("file_jobs")):
         raise Rejected("ambiguous: pass the exact event --fp")
     if fp and fp in st.get("receipts",[]):
         raise Rejected("already_confirmed")
@@ -110,6 +111,23 @@ def finish(chat, event_id, confirmed, reason, **diagnostics):
             return
         st.pop("sending")
         p = turns.find(st,event_id)
+        if sending.get("job_ack"):
+            status="confirmed" if confirmed else "unconfirmed"
+            if p and p.get("job"):
+                p["job"]["ack"]=status
+                file_jobs.audit(p,"ack_"+status)
+            if confirmed:
+                old=st.get("last_self_send")
+                if old:
+                    st["echoes"]=(st.get("echoes",[])+[old])[-8:]
+                st["last_self_send"]=_echo_record(sending,now)
+            elif reason!="blocked_before_click":
+                st["echoes"]=(st.get("echoes",[])+[_echo_record(sending,now)])[-8:]
+            log("delivery.jsonl",chat=chat,event_id=event_id,action="job_ack_"+status,
+                elapsed=round(now-sending["ts"],3))
+            return
+        if p and p.get("job"):
+            file_jobs.audit(p,"result_"+reason)
         if sending.get("proactive_key"):
             for entry in st.get("proactive_receipts", []):
                 if entry.get("key") == sending["proactive_key"]:
@@ -186,7 +204,7 @@ def can_fallback(chat, fp, reason):
 
 
 def deliver(chat, payload, fp=None, kind="send", transport=None, extra=(), *, quick=False,
-            voice_seconds=None):
+            voice_seconds=None, job_ack=False, job_id=None):
     sticker = kind == "send-sticker"
     marker = {"send-image":"[图片]", "send-file":"[文件]", "voice":"[语音]",
               "send-sticker":STICKER_PREVIEWS[0]}.get(kind,payload)
@@ -221,6 +239,13 @@ def deliver(chat, payload, fp=None, kind="send", transport=None, extra=(), *, qu
             else:
                 event_id = validate(st,roles[chat],fp,time.time(),before_lock=True)
             p = turns.find(st,event_id)
+            job=p.get("job")
+            if job_id is not None and (not job or job["id"]!=job_id):
+                raise Rejected("invalid_job")
+            if job_ack and (not job or job.get("ack")!="requested" or kind!="send"):
+                raise Rejected("invalid_job_ack")
+            if job and (kind!="send" or extra or quick or transport):
+                raise Rejected("file_job_text_only")
             remaining = deadline(p) - time.time()
             reserve = 0
             if kind == "voice" and not dispatch.voice_requested(p):
@@ -284,6 +309,14 @@ def deliver(chat, payload, fp=None, kind="send", transport=None, extra=(), *, qu
                                          source="local_ping" if quick else "worker",
                                          thread_id=p.get("thread_id"),sender=p.get("sender"),
                                          ttl=150 if kind=="voice" else 95)
+                    if job_ack:
+                        if p["job"].get("ack")!="requested":
+                            raise Rejected("already_claimed")
+                        p["job"]["ack"]="sending"
+                        st["sending"]["job_ack"]=True
+                        st["sending"]["ttl"]=30
+                    if p.get("job"):
+                        file_jobs.audit(p,"ack_sending" if job_ack else "result_sending")
                     if sticker:
                         st["sending"]["sticker"] = True
                     if voice_seconds is not None:
@@ -393,7 +426,8 @@ def _owner_auth(states, cfg, roles, auth_fp, now):
         raise Rejected("owner_not_configured")
     st = states.get(owner, {})
     p = turns.find(st, auth_fp) if auth_fp else None
-    if (not p or p.get("role") != "owner" or p.get("sender") != owner or not p.get("issued")
+    if (not p or p.get("job") or p.get("job_capacity") or p.get("role") != "owner"
+            or p.get("sender") != owner or not p.get("issued")
             or p.get("channel") != "A" or st.get("muted") or st.get("sending")
             or auth_fp in st.get("receipts", [])):
         raise Rejected("owner_auth_invalid")
@@ -582,13 +616,14 @@ def cli(chat,payload,args,kind):
     import argparse
     ap = argparse.ArgumentParser()
     ap.add_argument("--fp")
+    ap.add_argument("--job-id")
     ap.add_argument("--owner-auth-fp")
     ap.add_argument("--owner-authorized",action="store_true",
                     help="trusted host only, read the original owner command on stdin")
     ap.add_argument("--then",action="append",default=[])
     opts = ap.parse_args(args)
     if opts.owner_auth_fp is not None or opts.owner_authorized:
-        if kind != "send" or opts.fp is not None or opts.owner_auth_fp == "" or (
+        if kind != "send" or opts.job_id is not None or opts.fp is not None or opts.owner_auth_fp == "" or (
                 opts.owner_auth_fp and opts.owner_authorized):
             print(json.dumps(dict(ok=False,result="proactive_text_only",completed=False),ensure_ascii=False))
             return 1
@@ -598,6 +633,6 @@ def cli(chat,payload,args,kind):
         reply = deliver_proactive(chat,payload,opts.owner_auth_fp,
                                   opts.owner_authorized,extra=opts.then,host_instruction=direct)
     else:
-        reply = deliver(chat,payload,opts.fp,kind,extra=opts.then)
+        reply = deliver(chat,payload,opts.fp,kind,extra=opts.then,job_id=opts.job_id)
     print(json.dumps(reply,ensure_ascii=False))
     return 0 if reply["ok"] else 1

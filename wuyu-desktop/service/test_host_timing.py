@@ -182,6 +182,34 @@ class HostTimingTests(unittest.TestCase):
             run.return_value = subprocess.CompletedProcess([],0,stdout=json.dumps(dict(receipt,auth_fp="e"*32)))
             self.assertFalse(reply.batch([item])[0]["completed"])
 
+    def test_job_checkpoint_metadata_and_trace(self):
+        mark=dict(fp=self.fp,job_id="c"*32,stage="parse",done=4,total=20)
+        with patch.object(reply.subprocess,"run") as run:
+            run.return_value=subprocess.CompletedProcess([],0,stdout=json.dumps(dict(
+                event_id=self.fp,job_id=mark["job_id"],ok=True)))
+            self.assertEqual(self.invoke(["--job"],mark),0)
+            self.assertEqual(json.loads(run.call_args.kwargs["input"]),mark)
+            self.assertIn("service/file_jobs.py",run.call_args.args[0][-1])
+            self.assertEqual(self.invoke(["--job"],dict(mark,raw_text="secret")),2)
+            self.assertEqual(self.invoke(["--job"],dict(mark,done=99)),2)
+            run.assert_called_once()
+        reply.timing("b"*32,"unrelated")
+        with patch.object(sys,"stdout",io.StringIO()) as out:
+            self.assertEqual(reply.main(["--trace",self.fp]),0)
+        rows=json.loads(out.getvalue())["events"]
+        self.assertEqual([r["stage"] for r in rows],["job_parse","job_return"])
+        self.assertEqual(rows[0]["done"],4)
+        self.assertTrue(rows[1]["accepted"])
+
+    def test_long_expiry_only_when_bound_to_a_task(self):
+        item=dict(self.request,expires_at=time.time()+1500)
+        with patch.object(reply.subprocess,"run") as run:
+            run.return_value.returncode=0
+            self.assertEqual(self.invoke(["--send"],item),1)
+            self.assertEqual(self.invoke(["--send"],dict(item,job_id="b"*32)),0)
+            run.assert_called_once()
+            self.assertIn("--job-id",run.call_args.args[0][-1])
+
     def test_idle_dry_run_and_invalid_marks_never_record(self):
         self.assertEqual(self.hook("SILENT no_change"), "SILENT")
         with patch.object(reply.subprocess, "run") as run:

@@ -160,7 +160,7 @@ def check_idle(root, stack, apply):
     engine = safe_file(state, "engine_state.json")
     if engine.exists():
         busy = any(not isinstance(s, dict) or any(s.get(k) for k in
-                   ("pending", "waiting", "sending", "recovery")) for s in read_json(engine).values())
+                     ("pending", "waiting", "sending", "recovery", "file_jobs")) for s in read_json(engine).values())
     else:
         pending = safe_file(state, "pending.json")
         busy = pending.exists() and bool(read_json(pending))

@@ -21,6 +21,7 @@ import topic
 import chat_memory
 import context_read
 import turns
+import file_jobs
 
 STOP = re.compile(r"不要回复|别回复|不要回了|别回了|不用回复|停止回复")
 UI = os.environ.get("WUYU_UI_LOCK", "/tmp/wuyu-ui.lock")
@@ -101,8 +102,8 @@ def transaction(timeout=1):
         yield states, cfg, roles
         if states != before:
             save("engine_state.json", states)
-            save("pending.json", {c:turns.all_pending(s) for c,s in states.items()
-                                  if isinstance(s,dict) and s.get("pending")})
+            save("pending.json", {c:turns.outstanding(s) for c,s in states.items()
+                                  if isinstance(s,dict) and (s.get("pending") or s.get("file_jobs"))})
             for key, name in [("mentions","mention_ctx"),
                               ("snapshot","snapshot"), ("processed","processed_at_fps")]:
                 save(name + ".json", {c:s[key] for c,s in states.items()
@@ -158,6 +159,8 @@ def cancel(st, now, reason, p=None, chat=None):
     if p is None:
         p = st.get("pending")
     if p:
+        if p.get("job"):
+            file_jobs.audit(p,"cancelled",reason=reason)
         turns.remove(st,p)
         if p.get("issued"):
             st["require_fp_until"] = now + MAX_AGE
@@ -280,12 +283,19 @@ def observe(st, chat, role, row, now, actor="Muse", participation_groups=None):
         if not changed or not text:
             return
         recent_voice = st.pop("recent_voice", None)
-        if STOP.search(engine.body(text)) or topic.retraction(text,actor):
+        stopping=bool(STOP.search(engine.body(text)) or topic.retraction(text,actor))
+        if file_jobs.handle_input(st,text,role,now,observed,stopping):
+            return
+        if stopping or (file_jobs.STOP.fullmatch(text) and any(
+                file_jobs.FILE.fullmatch(m["text"]) for m in st.get("pending",{}).get("events",[]))):
             cancel(st, now, "withdrawn", chat=chat)
             return
         previous = copy.deepcopy(st.get("pending",{}))
         engine.install(st, dict(text=text, fp=engine.fingerprint(chat,text),
                         sender=chat, source="A",ts=now,priority=10))
+        st["pending"].pop("unread_span",None)
+        if delta>1:
+            st["pending"]["unread_span"]=delta
         st["pending"]["thread_id"] = previous.get("thread_id") or secrets.token_hex(12)
         st["pending"].pop("voice_repeat", None)
         if (recent_voice and recent_voice.get("role") == role and delta <= 1
@@ -389,6 +399,8 @@ def lifetime(p):
 
 
 def deadline(p):
+    if p.get("job"):
+        return p["job"]["until"]
     return p.get("message_time_bound", p.get("created", p.get("due_at", 0))) + lifetime(p)
 
 
@@ -396,9 +408,14 @@ def expire(st, now):
     turns.migrate(st,now)
     if st.get("recent_voice") and now-st["recent_voice"]["ts"] > 60:
         st.pop("recent_voice",None)
-    for p in turns.all_pending(st):
+    for p in turns.outstanding(st):
         if now>=deadline(p):
             cancel(st,now,"expired",p)
+        elif p.get("job"):
+            job=p["job"]
+            if now-job["updated"]>=file_jobs.STALL and not job.get("reported_stall"):
+                job["reported_stall"]=True
+                file_jobs.audit(p,"progress_missing",idle=round(now-job["updated"],2))
         elif (p.get("issued") and now-p["issued"]>=20 and not p.get("slow_logged")
               and st.get("sending",{}).get("id")!=p.get("event_id")):
             p["slow_logged"]=True
@@ -411,6 +428,11 @@ def expire(st, now):
     if inflight and now - inflight["ts"] > inflight["ttl"]:
         st.pop("sending")
         p = turns.find(st,inflight["id"])
+        if inflight.get("job_ack"):
+            if p and p.get("job"):
+                p["job"]["ack"]="unconfirmed"
+                file_jobs.audit(p,"ack_unconfirmed")
+            return
         if p:
             cancel(st,now,"unconfirmed",p)
 
@@ -463,7 +485,7 @@ def event(chat, st, role, p=None):
     questions = [dict(sender=sender,text=i["text"]) for i in items if i.get("text")]
     memory = p.get("memory_result") or chat_memory.context(
         STATE,chat,role,sender,latest or t["text"],source="followup" if latest else t["source"])
-    p["sticker_mode"] = sticker_mode(st,p,memory)
+    p["sticker_mode"] = "off" if p.get("job") else sticker_mode(st,p,memory)
     continuous = bool(p.get("continuous"))
     target = sender if role=="group" and turns.known(sender) and p["channel"]=="A" else None
     hint = ("同群不同 fp 分别答，只答 thread_msgs 中提问者，background_msgs 仅背景，不能猜作者。"
@@ -506,6 +528,9 @@ def event(chat, st, role, p=None):
         data["delivery"] += "根据上次语音请求按本轮次数复述，合成一条语音，仅发一次。"
     if full and p.get("context_at"):
         data["context_at"] = p["context_at"]
+    if p.get("unread_span"):
+        data["unread_span"]=p["unread_span"]
+    file_jobs.describe(data,p)
     return context_read.scope(data,full or st.get("previews",[]))
 
 
@@ -520,7 +545,7 @@ def ready(states, roles, now, visible, *, live=False):
         expire(st, now)
         if chat not in visible or st.get("muted"):
             continue
-        for p in turns.all_pending(st):
+        for p in turns.outstanding(st):
             if st.get("sending",{}).get("id") == p.get("event_id") and p.get("event_id"):
                 continue
             if p.get("role") != roles[chat] or not p.get("event_id"):
@@ -537,6 +562,8 @@ def ready(states, roles, now, visible, *, live=False):
                         count=len(p["events"]), quiet=round(now-p["created"],3),
                         window=round(now-p["burst_at"],3))
             p["issued"]=now
+            if not p.get("job"):
+                file_jobs.attach(st,p,now)
             result.append(event(chat,st,roles[chat],p))
             log("decisions.jsonl",chat=chat,pending=p,lag=round(now-p["created"],3))
     return sorted(result, key=rank)

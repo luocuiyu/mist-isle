@@ -226,12 +226,14 @@ def read(chat, fp, limit=6):
                     return {"obsolete": True}
                 st = states.get(chat, {})
                 validate(st, roles[chat], fp, time.time())
-                pending = st.get("pending") or {}
+                pending = st.get("file_jobs",{}).get(fp) or st.get("pending") or {}
                 preview = None
                 if (roles[chat] in ("owner","trusted","ordinary") and cfg.get("prefetch_private",True) is True
                         and pending.get("event_id")==fp and pending.get("channel")=="A"
                         and not st.get("waiting") and not st.get("sending")):
                     preview = (st.get("snapshot") or {}).get("preview")
+                    if pending.get("job") and preview!=pending["trigger"]["text"]:
+                        return {"reason":"tail_mismatch"}
             msgs = (visible_tail(chat, limit, private_preview=preview) if preview
                     else visible_tail(chat, limit))
             if msgs:
@@ -297,6 +299,11 @@ def enrich(outcome, budget, log):
         if not msgs or not isinstance(msgs, list) or not all(isinstance(s, str) for s in msgs):
             _record(log, event, start, "context_fallback", reason=data.get("reason", "no_rows"))
             return outcome
+        if event.get("unread_span"):
+            from file_jobs import recover
+            if recover(event,msgs) is False:
+                _record(log,event,start,"context_obsolete",reason="withdrawn")
+                return None
         event.update(context_source="fulltext",context_at=time.time())
         scope(event, msgs)
         _record(log, event, start, "context_ready", count=event["context_count"],

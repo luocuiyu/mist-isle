@@ -69,6 +69,14 @@ python3 -B service/chat_memory.py forget --chat '测试' --role group --note '�
 - Muse 宿主用 `python3 -B ~/hooks/scripts/reply.py --trace 事件指纹` 查看本机最近 1 MiB 计时记录中的该版本事件，最多 128 条，不需要 SSH。对照 job_start、job_return 和 VM 记录区分请求发出、内核接受及发送确认。
 - wake 仅表示宿主准备唤醒。没有平台启动回调或 Worker 主动上报时，不能推断在排队、下载或生成。接单回执 job_ack_confirmed 与最终 confirmed 分开统计。长文件和忙碌会话的微信预览可能不完整，无法核实就请对方澄清。
 
+### 附件下载与存放
+
+宿主 `reply.py --download` 通过与语音工具相同的 SSH 标准输入通道调用 VM 的 `service/file_download.py`，微信界面由 `adapter/file_receive.py` 操作。上线要同时更新两端。宿主不会接收原文件，VM 上的 `inbox/<job_id>/` 保存独立的随机文件名，目录权限 700、下载完成的文件权限 600。此目录不进入 Git 或发布包。文件不会在任务结束时自动删除，请按本机留存要求处理。
+
+单个文件最多 512 MiB。工具比较微信标注大小、文件大小稳定性和 SHA-256，PDF 还检查头尾，部分办公格式检查 ZIP 封装。这些检查不能证明内容可信或可完整解析。文件不在可见范围、重名、路径异常、权限变化或无法验证时停止。只处理微信原生文件气泡，不下载聊天链接。大文件等待写入和计算摘要时不持有微信窗口锁。
+
+在 `poll.py --queue` 的任务摘要里看 downloads。VM 的 `worker.jsonl` 记录 download_requested、download_wechat_downloading、download_saving、download_ready 和 download_blocked 等状态，宿主的 `--trace` 记录 download_request 和 download_return。以 job_id 关联同一任务，用 event_id 确定当前版本。日志不写原始文件名、存放路径、摘要值或正文。
+
 ### 时间记录
 
 按 `trigger.fp` 对齐 VM 的 `event_id` 和宿主的 `fp`。先在 VM 执行 `python3 -B service/poll.py --queue '测试'`。已分发的任务显示 `waited` 秒，超过 20 秒仍未开始发送时标记 `slow`，每个版本只记录一次，不重启 Worker。

@@ -204,6 +204,53 @@ def checkpoint(item):
     return 0 if result["ok"] else 1
 
 
+def download(item):
+    """Ask the VM to save an indexed attachment. Keep names and file data off argv."""
+    if (not isinstance(item,dict) or set(item)!={"fp","job_id","index"}
+            or not valid_fp(item["fp"]) or not valid_fp(item["job_id"])
+            or type(item["index"]) is not int or not 0<=item["index"]<50):
+        print(json.dumps(dict(ok=False,ready=False,result="invalid_download")))
+        return 2
+    fp=item["fp"]
+    if superseded(fp):
+        timing(fp,"download_skipped",status="superseded")
+        print(json.dumps(dict(ok=False,ready=False,result="superseded")))
+        return 1
+    start=time.monotonic()
+    timing(fp,"download_request",job_id=item["job_id"],index=item["index"])
+    result=dict(event_id=fp,ok=False,ready=False,result="download_unconfirmed")
+    try:
+        cmd=vm_command(["timeout","-k","2","60","python3","-B","service/file_download.py"])
+        proc=subprocess.run(cmd,input=json.dumps(item).encode(),capture_output=True,timeout=72)
+        data=json.loads(proc.stdout)
+        if (isinstance(data,dict) and data.get("event_id")==fp and data.get("job_id")==item["job_id"]
+                and data.get("index")==item["index"] and isinstance(data.get("result"),str)
+                and re.fullmatch("[a-z_]{1,48}",data["result"])):
+            if proc.returncode and data.get("ok") is False:
+                result["result"]=data["result"]
+            elif proc.returncode==0 and data.get("ok") is True:
+                if data.get("ready") is False and data["result"] in ("wechat_downloading","saving"):
+                    result=dict(result,ok=True,result=data["result"],bytes=data.get("bytes",0))
+                elif (data.get("ready") is True and data["result"]=="ready"
+                      and type(data.get("bytes")) is int and data["bytes"]>0
+                      and isinstance(data.get("sha256"),str) and re.fullmatch("[0-9a-f]{64}",data["sha256"])
+                      and isinstance(data.get("vm_path"),str)
+                      and re.fullmatch(r"/[^\\\r\n\x00]+/inbox/"+item["job_id"]+
+                                       r"/[0-9a-f]{24}\.[a-z0-9]{2,5}",data["vm_path"])
+                      and ".." not in Path(data["vm_path"]).parts):
+                    result={k:data[k] for k in ("ok","event_id","job_id","index","ready","result",
+                                                "bytes","sha256","vm_path","expires_at") if k in data}
+    except (ValueError,OSError,subprocess.SubprocessError):
+        pass
+    if superseded(fp):
+        result=dict(event_id=fp,ok=False,ready=False,result="superseded")
+    timing(fp,"download_return",job_id=item["job_id"],index=item["index"],
+           elapsed=round(time.monotonic()-start,3),status=result["result"],
+           bytes=result.get("bytes",0) if type(result.get("bytes",0)) is int else 0)
+    print(json.dumps(result,ensure_ascii=False))
+    return 0 if result["ok"] else 1
+
+
 def trace(fp):
     """Read bounded local timing without SSH, message bodies or cross-event history."""
     if not valid_fp(fp):
@@ -228,7 +275,7 @@ def trace(fp):
                     continue
                 rows.append({k:v for k,v in record.items() if k in (
                     "ts","stage","elapsed","status","returncode","operation","done","total",
-                    "accepted","ack","error","replacement","job_id")})
+                    "accepted","ack","error","replacement","job_id","index","bytes")})
     except FileNotFoundError:
         pass
     except OSError:
@@ -241,6 +288,8 @@ def main(args):
     if len(args)==2 and args[0]=="--trace":
         return trace(args[1])
     request = json.load(sys.stdin)
+    if args==["--download"]:
+        return download(request)
     if args==["--job"]:
         return checkpoint(request)
     if args in (["--batch-send"], ["--batch-submit"]):
